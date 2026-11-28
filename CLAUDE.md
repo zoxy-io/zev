@@ -18,25 +18,43 @@ simulator, and kqueue (macOS development only). Read before writing code:
 
 ## Status
 
-The repository has no build or source yet. The gates below are the first
-slices to build, before any feature; until a gate exists, nothing can be said
-to pass it. The benchmark harness comes first among them: the libxev fork
-zoxy runs today is the baseline every zev number is measured against, and it
-has to be recorded before zev changes anything.
+The library, its three backends and every gate below exist and pass;
+io_uring is exercised against a real kernel through `-Dlinux-docker`
+(aarch64). zoxy's adapter onto zev — the report's first adoption step —
+is `src/io/ZevIo.zig` on zoxy's `zev-adapter` branch, selected by
+`-Dio-backend=zev`; zoxy's contract scenarios and its live gate pass on it
+over kqueue and over io_uring. Not yet done:
+
+- the A/B the adapter exists for: zoxy's benchmark, libxev against zev, on
+  the Linux bench host (zev's own scenarios have no libxev twin either);
+- pinning zev in zoxy by content hash, as zoxy's dependency policy needs:
+  the adapter branch uses a path dependency until zev is published;
+- io_uring on x86_64 against a real kernel: the x86_64 build compiles and
+  its simulator tests pass under emulation, which has no io_uring;
+- the first A/B measurements the performance review asked for: several
+  accepts armed per listener (or multishot accept), `RECVSEND_POLL_FIRST`
+  on buffer-select receives, the timer heap's layout, and cancels with
+  `IOSQE_CQE_SKIP_SUCCESS`.
+
+The initial commit holds documents only, so the first baseline
+`--compare` can build is the commit that adds the library.
 
 ## Gates — run before every commit
 
-- `zig build ci` — everything in this list except the format check and the
-  wall-clock benchmark, in one step.
+- `zig build ci` — everything in this list except the wall-clock
+  benchmark, in one step.
 - `zig build test` — unit tests, including the size guards on embedded types
   and the failing-allocator tests on hot paths.
 - `zig build conformance` — the shared contract suite on every backend the
   host can run: io_uring on Linux, kqueue on macOS, the simulator everywhere.
-  A kqueue failure is fixed in the kqueue backend, never by changing the
-  contract.
-- `zig build sim` — seeded simulator runs. A failure prints its seed;
-  `zig build sim -- <seed>` replays the exact schedule. It includes a
-  same-seed determinism check that compares event traces.
+  `-Dlinux-docker` also builds the Linux binary and runs it in a container
+  with io_uring allowed, so a macOS host exercises the production backend
+  against a real kernel (the same flag works on `zig build test`). A kqueue
+  failure is fixed in the kqueue backend, never by changing the contract.
+- `zig build sim` — seeded simulator workloads, 256 seeds by default
+  (`-- <first> <count>` for more). A failure prints its seed;
+  `zig build sim -- <seed>` replays the exact schedule. Every seed runs twice
+  and the two traces must match.
 - `zig build costs` — the structural cost table. For each operation and cost
   scenario: SQEs, CQEs, `io_uring_enter` calls, clock reads and embedded
   bytes, compared exactly against the checked-in table. Any change fails
@@ -44,38 +62,40 @@ has to be recorded before zev changes anything.
   visible in the diff and an improvement is always recorded.
 - `zig build lint` — function length (70 code lines), unbounded loops, and the
   rule that OS interfaces are imported only by backend files.
-- `zig build -Dtarget=x86_64-linux` and `zig build -Dtarget=aarch64-macos` —
-  both platforms' backends compile from either host.
-- `zig fmt --check src build.zig build.zig.zon` (plus `scripts` and `bench`
-  once they exist) — the format gate. A PostToolUse hook in
+- `zig build cross` — every backend compiles for x86_64 and aarch64 Linux
+  and macOS from either host.
+- `zig build fmt` — the format gate (`zig fmt --check` over `src`, `tools`,
+  `scripts`, `bench` and the build files). A PostToolUse hook in
   `.claude/settings.json` formats `.zig` and `.zon` files as they are edited.
 
 ### The benchmark degradation guard
 
 - `zig build bench -- --compare <ref>` (Linux with io_uring only) builds
   `<ref>` and the working tree with ReleaseSafe, the configuration zoxy ships,
-  and runs them interleaved on the same host. It fails when the candidate's
-  median on any scenario is worse than the baseline's by more than the
-  threshold: twice the spread an A/A run measured on that host, recorded
-  beside the results. Results name the host, kernel and CPU; bands from
-  different hosts or kernels are never compared.
+  and runs them interleaved on the same host (`--runs N`, five by default).
+  A scenario regresses when two things hold at once: the candidate's median
+  is worse by more than twice the larger run-to-run spread either build
+  showed in that session, and every candidate run is slower than every
+  baseline run (1 chance in 252 at five runs under no real change). Bands
+  from different hosts or kernels are never compared.
 - **When it is required:** for every slice that touches a hot path — the
   tick, submission and delivery, timers, cancels, the io_uring backend, or
   any type a consumer embeds per slot — and for every commit that is to
   become a zoxy pin. `<ref>` is the slice's parent commit. macOS cannot run
   it, since kqueue performance is not measured, so these slices need the
   Linux bench host before they commit.
-- **Initial scenarios**, each chosen because the research found it is where
-  loops differ:
-  - timer churn at 4,096 and more live timers, mostly reset and rarely fired;
-  - echo ping-pong at 1, 100 and 10,000 connections, the range in which
+- **Scenarios** (`bench/main.zig`), each chosen because the research found
+  it is where loops differ:
+  - timer churn at 4,096 live timers, mostly moved later and rarely fired;
+  - echo ping-pong at 1, 100 and 1,000 connections, the range in which
     io_uring goes from losing to winning on batching;
-  - a cancel storm at 10,000 connections, the load that wedged zio's
-    submission queue;
-  - an accept burst;
-  - provided-buffer head receives with most connections idle.
+  - a cancel storm at 1,000 connections, the kind of load that wedged
+    zio's submission queue;
+  - an accept burst of 500;
+  - provided-buffer head receives on 1,000 connections, a tenth speaking.
 
-  The libxev fork runs the same scenarios as a reference point.
+  Running the libxev fork through the same scenarios, as a reference point,
+  is still to do.
 - **A regression lands only on purpose**: the commit says why, carries the
   A/B numbers with host and kernel, and updates the cost table.
 - zoxy's own benchmark (zrk against an nginx origin) stays the end-to-end

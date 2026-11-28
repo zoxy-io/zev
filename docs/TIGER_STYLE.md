@@ -60,7 +60,7 @@ original.
   `assert(a); assert(b);`. Use `if (a) assert(b);` for implications. Assert
   relationships between comptime constants. **Every public entry point asserts
   the caller's side of the contract** — the op cell is not armed, the owner is
-  not closing, the buffer is non-empty — because that is the cheapest place to
+  not drained, the buffer is non-empty — because that is the cheapest place to
   catch misuse of a library.
 - **All errors handled.** No `catch unreachable` on a reachable error; no
   swallowed errors. (92% of catastrophic failures come from mishandled non-fatal
@@ -215,10 +215,11 @@ original.
   are deterministic, so they gate every commit on every host.
 - **Wall-clock performance is compared A/B, never against a remembered
   number.** `zig build bench -- --compare <ref>` builds the baseline and the
-  candidate, runs them interleaved on the same Linux host, and fails when the
-  candidate's median is worse by more than the threshold. The threshold is
-  twice the spread an A/A run measures on that host, recorded beside the
-  results. Bands from different hosts or kernels are never compared.
+  candidate, runs them interleaved on the same Linux host, and fails a
+  scenario when its median is worse by more than twice the larger
+  run-to-run spread either build showed and every candidate run is slower
+  than every baseline run. Bands from different hosts or kernels are never
+  compared.
 - **A regression lands only on purpose.** A slice that trades speed for
   safety says so in its commit message, with the A/B numbers, the host and
   the kernel, and updates the cost table in the same commit.
