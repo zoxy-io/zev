@@ -36,8 +36,9 @@ over kqueue and over io_uring. Not yet done:
   on buffer-select receives, the timer heap's layout, and cancels with
   `IOSQE_CQE_SKIP_SUCCESS`.
 
-The initial commit holds documents only, so the first baseline
-`--compare` can build is the commit that adds the library.
+The first commit `--compare` can build as a baseline is the one that
+added the library (`zev: the event loop library, its three backends and
+its gates`); the initial commit holds documents only.
 
 ## Gates — run before every commit
 
