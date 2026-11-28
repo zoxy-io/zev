@@ -1,0 +1,18 @@
+.{
+    .name = .zev,
+    // The library's version. zoxy pins zev by content hash, not by this
+    // string, so it is informational until a release process exists.
+    .version = "0.1.0",
+    .fingerprint = 0x7cb7f7f7769661e, // Changing this has security and trust implications.
+    // Equal to zoxy's pin, and moved together with it (CLAUDE.md).
+    .minimum_zig_version = "0.17.1",
+    // None, by policy: zev depends on the Zig standard library only.
+    .dependencies = .{},
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "costs.zon",
+        "README.md",
+    },
+}
