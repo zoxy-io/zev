@@ -33,8 +33,9 @@ over kqueue and over io_uring. Not yet done:
   8,542 req/s on libxev against 8,507 and 8,134 on zev, every drain was
   clean, and zev's memory budget is 74 KiB (0.03%) larger. The verdict
   needs the quiet host; zev's own scenarios have no libxev twin either;
-- pinning zev in zoxy by content hash, as zoxy's dependency policy needs:
-  the adapter branch uses a path dependency until zev is published;
+- making zoxy-io/zev public: zoxy's `zev-adapter` branch pins zev by
+  content hash at 3102a73, and a machine without access to the private
+  repository cannot fetch it (only `-Dio-backend=zev` builds ask);
 - io_uring on x86_64 against a real kernel: the x86_64 build compiles and
   its simulator tests pass under emulation, which has no io_uring;
 - the first A/B measurements the performance review asked for: several
