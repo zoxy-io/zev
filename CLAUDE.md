@@ -37,8 +37,10 @@ anonymously, CI included, with no seeding. Not yet done:
   (0.03%) larger. The run rules out a large regression, not a small one:
   its latency thresholds are 15–125%, as noisy as the rows that never
   touch zoxy, and its overload row is fixed by the admission ratio
-  (5,003 req/s on both), not by the loop. What is left is the review and
-  merge of its PR, zoxy-io/zoxy#507 (the branch sits on zoxy `main`).
+  (5,003 req/s on both), not by the loop. Its PR, zoxy-io/zoxy#507, now
+  also makes zev zoxy's only backend and retires the libxev fork (its
+  pin, `XevIo`, the epoll build); what is left is its review and merge.
+  zoxy on zev refuses kernels older than 6.1, as zev does.
 
 The performance review's first A/B measurements are done (#5–#8): several
 accepts armed per listener or multishot accept, `RECVSEND_POLL_FIRST` on
@@ -118,15 +120,12 @@ its gates`); the initial commit holds documents only.
   - an accept burst of 500;
   - provided-buffer head receives on 1,000 connections, a tenth speaking.
 
-  Their libxev twins live in zoxy, which pins the fork, so zev keeps no
-  dependency (#4): `bench/micro/libxev_scenarios.zig` (zoxy-io/zoxy#508
-  until it merges), built by zoxy's `bench-micro` on Linux, mirrors these
-  scenarios as of befddb1; a change
-  to one here needs the same change there. Interleaved and pinned on the
-  bench host, they are level within a few percent except timer churn,
-  where libxev's kernel timeout removals cost about 495× zev's userspace
-  timers, and echo_1, where libxev led by 3–4% in two sessions (#4). A
-  reference point, not a gate.
+  Their libxev twins (#4) were measured once, interleaved and pinned on
+  the bench host: level within a few percent except timer churn, where
+  libxev's kernel timeout removals cost about 495× zev's userspace
+  timers, and echo_1, where libxev led by 3–4% in two sessions. They
+  served the adoption decision and retired with the fork, unmerged
+  (zoxy-io/zoxy#508); the numbers stay on #4.
 - **A regression lands only on purpose**: the commit says why, carries the
   A/B numbers with host and kernel, and updates the cost table.
 - zoxy's own benchmark (zrk against an nginx origin) stays the end-to-end
