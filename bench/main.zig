@@ -360,7 +360,12 @@ fn cancelStorm(loop: *Io) !Result {
     const pairs = try openPairs(loop, pairs_max, &pair_storage);
     defer pairs.close();
     var idlers: [pairs_max]Idler = undefined;
-    const rounds: u32 = 8;
+    // A round's measured window is about 140 µs on the bench host, so the
+    // run's total window must be long enough that a sub-millisecond hiccup
+    // cannot decide the guard's spread. At 8 rounds (about 1 ms) 9 of 20
+    // pinned runs there came in 20–40% slow; at 256 (about 36 ms, within
+    // the socket scenarios' 25–55 ms) all 20 fell within 2.4% of each other.
+    const rounds: u32 = 256;
     var ns: u64 = 0;
     for (0..rounds) |_| {
         for (&idlers, pairs.servers) |*idler, socket| {
