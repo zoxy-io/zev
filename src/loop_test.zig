@@ -1055,3 +1055,30 @@ test "loop: a cancel after a stalled write is performed finds nothing, and the w
     try testing.expectEqual(@as(u32, 5), try writer.written.?.value);
     try testing.expect(loop.now() < again + 30 * std.time.ns_per_ms);
 }
+
+test "loop: a dial over IPv6 comes from ::1, and one over IPv4 from 127.0.0.1" {
+    var loop: Io = undefined;
+    try loop.init(testing.allocator, options(10, Simulator.Faults.none));
+    defer loop.deinit(testing.allocator);
+    var loopback6: [16]u8 = @splat(0);
+    loopback6[15] = 1;
+    const listen6: types.Address = .{ .ip = .{ .ip6 = .{ .bytes = loopback6, .port = 0 } } };
+    for ([_]types.Address{ loopback, listen6 }) |bind| {
+        const listener = try loop.listen(&bind, .{ .backlog = 4, .reuse_port = false });
+        defer loop.closeListener(listener);
+        const address: types.Address = .{ .ip = loop.listenerAddress(listener) };
+        var aimed: Aimed = .{};
+        try aimed.connectPair(&loop, &address, listener);
+        const client = try aimed.connected.?.value;
+        defer loop.closeSocket(client);
+        const server = try aimed.accepted.?.value;
+        defer loop.closeSocket(server);
+        const peer = loop.peerAddress(server);
+        try testing.expectEqual(std.meta.activeTag(bind.ip), std.meta.activeTag(peer));
+        try testing.expect(peer.eql(&loop.localAddress(client)));
+        // Loopback itself, on the port the dial took.
+        var expected = bind.ip;
+        expected.setPort(peer.getPort());
+        try testing.expect(peer.eql(&expected));
+    }
+}

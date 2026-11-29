@@ -753,7 +753,7 @@ fn submitConnect(simulator: *Simulator, state: *OpState, address: *const types.A
         simulator.streams[client].open = false;
         return simulator.complete(state, -errnoValue(.out_of_memory), 0);
     };
-    const client_address = simulator.ephemeral();
+    const client_address = dialerAddress(address, simulator.ephemeral().getPort());
     // An accepted socket's local address is where the client dialed — not
     // the listener's, which may be the unspecified address.
     const server_address = switch (address.*) {
@@ -980,12 +980,27 @@ fn allocStream(simulator: *Simulator) ?u16 {
     return null;
 }
 
+/// The next ephemeral port, as an IPv4 address whose port is all its
+/// callers read: a dialer's address is `dialerAddress`'s to choose.
 fn ephemeral(simulator: *Simulator) types.IpAddress {
     assert(simulator.port_next >= ephemeral_port_first);
     const port = simulator.port_next;
     simulator.port_next +%= 1;
     if (simulator.port_next < ephemeral_port_first) simulator.port_next = ephemeral_port_first;
     return .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = port } };
+}
+
+/// Where a dial comes from: the loopback address of the family it dials,
+/// as the kernel picks a source for a loopback destination, on an
+/// ephemeral port. A unix dial has no address of its own; it keeps the
+/// IPv4 one, which nothing reads.
+fn dialerAddress(address: *const types.Address, port: u16) types.IpAddress {
+    assert(port >= ephemeral_port_first);
+    const ip6 = address.* == .ip and address.ip == .ip6;
+    if (!ip6) return .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = port } };
+    var loopback6: [16]u8 = @splat(0);
+    loopback6[15] = 1;
+    return .{ .ip6 = .{ .bytes = loopback6, .port = port } };
 }
 
 fn findListener(simulator: *Simulator, address: *const types.Address) ?*ListenerEntry {
