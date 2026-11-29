@@ -9,6 +9,12 @@
 //!   - every owner drains, every socket is closed, nothing is left armed;
 //!   - the same seed replays the same trace, delivery for delivery.
 //!
+//! One seed in eight also strands the ops of one kind mid-run, ops the
+//! backend took and will never deliver. Those runs end in `Deadlock` with
+//! the stranded ops still armed, and check instead that every owner left
+//! holding one reached its own backstop (a deadline, or the acceptor's
+//! cancel), and that every arm is a delivery or a stranded op.
+//!
 //! A failure prints its seed; `zig build sim -- <seed>` replays it.
 
 const std = @import("std");
@@ -35,6 +41,7 @@ var totals: struct {
     echoed_in_full: u64 = 0,
     clients: u64 = 0,
     pressure: u64 = 0,
+    strands: u64 = 0,
 } = .{};
 
 pub const panic = std.debug.FullPanic(onPanic);
@@ -63,25 +70,49 @@ pub fn main(init: std.process.Init) !u8 {
         }
     }
     std.debug.print("sim: {d} seeds passed, from {d}: {d} completions, {d} cancels, {d} timer fires, " ++
-        "{d} drains, {d} fd-limit accepts, {d} of {d} clients echoed in full\n", .{
-        iterations,        first,               totals.completions / 2,    totals.cancels / 2, totals.timer_fires / 2,
-        totals.drains / 2, totals.pressure / 2, totals.echoed_in_full / 2, totals.clients / 2,
+        "{d} drains, {d} fd-limit accepts, {d} stranding runs, {d} of {d} clients echoed in full\n", .{
+        iterations,                first,              totals.completions / 2, totals.cancels / 2,
+        totals.timer_fires / 2,    totals.drains / 2,  totals.pressure / 2,    totals.strands / 2,
+        totals.echoed_in_full / 2, totals.clients / 2,
     });
     return 0;
 }
 
-const Failure = error{ Corrupted, Leaked, Unbalanced } || zev.ReapError || zev.ListenError || Simulator.InitError;
+const Failure = error{ Corrupted, Leaked, Unbalanced, Unbackstopped } ||
+    zev.ReapError || zev.ListenError || Simulator.InitError;
 
 /// One workload under one seed, returning its trace hash.
 fn runSeed(allocator: std.mem.Allocator, seed: u64) Failure!u64 {
     var draw = Simulator.Prng.init(seed ^ 0x5a5a_5a5a);
+    // Its own stream, so a seed's workload and faults are the same whether
+    // or not it strands.
+    var strand_draw = Simulator.Prng.init(seed ^ 0x57a4_d5ee);
+    const strand_at: ?u64 = if (strand_draw.below(8) == 0) 1 + strand_draw.below(150) else null;
+    // A stranding run ends with ops still armed, which `deinit` refuses:
+    // an arena takes its tables back instead. Every other run allocates
+    // from `allocator`, whose leak checks then see `deinit`.
+    var arena: std.heap.ArenaAllocator = .init(allocator);
+    defer arena.deinit();
+    const tables = if (strand_at == null) allocator else arena.allocator();
     var loop: Io = undefined;
-    try loop.init(allocator, options(seed, faultsFor(&draw)));
-    defer loop.deinit(allocator);
+    try loop.init(tables, options(seed, faultsFor(&draw)));
     var harness: Harness = .{ .loop = &loop, .draw = draw, .trace = std.hash.Wyhash.init(seed) };
+    harness.strand_at = strand_at;
+    harness.strand_draw = strand_draw;
     try harness.start();
-    try loop.run();
-    try harness.check();
+    loop.run() catch |err| {
+        // Only what was stranded may leave the loop with nothing it can do.
+        if (err != error.Deadlock or harness.stranded_kind == null) return err;
+    };
+    if (harness.stranded_kind) |_| {
+        try harness.checkStranded();
+        totals.strands += 1;
+    } else {
+        try harness.check();
+    }
+    // Last, so the counters and the trace are read first. A seed drawn to
+    // strand that never did still deinits, into its arena.
+    defer if (harness.stranded_kind == null) loop.deinit(tables);
     totals.completions += loop.counters.completions;
     totals.cancels += loop.counters.cancel_submissions;
     totals.timer_fires += loop.counters.timer_fires;
@@ -156,6 +187,12 @@ const Harness = struct {
     arms: u64 = 0,
     deliveries: u64 = 0,
     pressure: u64 = 0,
+    /// The delivery after which this seed strands, if it does.
+    strand_at: ?u64 = null,
+    strand_draw: Simulator.Prng = undefined,
+    stranded_kind: ?Simulator.StrandKind = null,
+    /// Ops stranded, never delivered: each still counts as an arm.
+    stranded_ops: u64 = 0,
 
     fn start(harness: *Harness) Failure!void {
         harness.listener = try harness.loop.listen(&.{ .ip = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 0 } } }, .{
@@ -178,6 +215,29 @@ const Harness = struct {
     fn delivered(harness: *Harness, event: u8, value: i64) void {
         harness.deliveries += 1;
         harness.note(event, value);
+        if (harness.strand_at == harness.deliveries) harness.strand();
+    }
+
+    /// Strand every op of one kind the backend holds, picked from the kinds
+    /// it holds now, so a stranding seed always takes something.
+    fn strand(harness: *Harness) void {
+        assert(harness.stranded_kind == null);
+        const strandable = [_]Simulator.StrandKind{ .accept, .connect, .recv, .send, .cancel };
+        var held: [strandable.len]Simulator.StrandKind = undefined;
+        var held_count: u32 = 0;
+        for (strandable) |kind| {
+            if (!harness.loop.backend.hasPending(kind)) continue;
+            held[held_count] = kind;
+            held_count += 1;
+        }
+        if (held_count == 0) return;
+        const kind = held[harness.strand_draw.below(held_count)];
+        const taken = harness.loop.backend.strandPending(kind);
+        assert(taken >= 1);
+        harness.stranded_kind = kind;
+        // A stranded cancel was never an arm: its target delivers on its own.
+        if (kind != .cancel) harness.stranded_ops += taken;
+        harness.note('Z', @as(i64, @backingInt(kind)) * 1000 + taken);
     }
 
     /// One event in the trace the determinism check compares.
@@ -210,6 +270,43 @@ const Harness = struct {
         for (harness.clients[0..harness.clients_count]) |client| {
             if (client.corrupted) return error.Corrupted;
         }
+    }
+
+    /// A stranding run: whoever holds a stranded op reached its own
+    /// backstop, and every arm is a delivery or an op still armed, stranded
+    /// ones among them. An owner stuck behind someone else's strand is not
+    /// asked about: the acceptor still accepting for clients that cannot
+    /// finish is waiting, not lost.
+    fn checkStranded(harness: *Harness) Failure!void {
+        assert(harness.stranded_kind != null);
+        assert(harness.loop.hasWork());
+        var still_armed: u64 = @intFromBool(harness.acceptor.accept.armed());
+        for (harness.clients[0..harness.clients_count]) |*client| {
+            if (client.corrupted) return error.Corrupted;
+            const holds = stranded(&client.dial) or stranded(&client.recv) or stranded(&client.send);
+            if (holds and !client.tearing_down) return error.Unbackstopped;
+            still_armed += armedCount(&.{ &client.dial, &client.recv, &client.send });
+        }
+        for (&harness.sessions) |*session| {
+            const holds = stranded(&session.recv) or stranded(&session.send);
+            if (holds and !session.tearing_down) return error.Unbackstopped;
+            still_armed += armedCount(&.{ &session.recv, &session.send });
+        }
+        const accepting = harness.clients_done != harness.clients_count;
+        if (stranded(&harness.acceptor.accept) and accepting) return error.Unbackstopped;
+        if (still_armed < harness.stranded_ops) return error.Unbalanced;
+        if (harness.arms != harness.deliveries + still_armed) return error.Unbalanced;
+    }
+
+    fn armedCount(ops: []const *const Io.Op) u64 {
+        var count: u64 = 0;
+        for (ops) |op| count += @intFromBool(op.armed());
+        return count;
+    }
+
+    fn stranded(op: *const Io.Op) bool {
+        if (op.backend.status == .stranded) assert(op.armed());
+        return op.backend.status == .stranded;
     }
 };
 

@@ -214,6 +214,24 @@ fails with the errno the test names, from the simulator's own `Errno`, so
 what is exercised is the caller's mapping of zev's error classes; none
 draws from the PRNG, so aiming one moves no other fate.
 
+Everything above completes, which is faithful to io_uring and blind to the
+class of bug a caller's watchdog and drain backstop exist for: an op the
+backend took and never delivers. A test strands ops for that.
+`strandPending(kind)` takes every op of a kind the backend holds, waiting
+or with its completion already queued; `strandNext(kinds)` takes the next
+op submitted of any of them, such as the cancel a teardown arms once it is
+under way, and `strandedNext` says what it took; `hasPending(kind)` says
+whether there is one to take. Cancels are a kind of their own: a stranded
+cancel never lands and never reaches its target, which completes on its
+own. A stranded op stays armed in the generic layer for good, so its owner
+never drains, and a cancel of it lands having found nothing, as io_uring's
+does for an op it lost. It no longer counts against its socket, which may
+close. A run left with only stranded ops reports `Deadlock` once no timer
+is armed: until then the caller's watchdog can still fire. Timers are the
+generic layer's and never reach the backend, so a strand cannot take one.
+`zig build sim` strands one kind on one seed in eight and checks that each
+owner left holding a stranded op reached its own backstop.
+
 It is never kinder than the kernel: a cancel that loses the race leaves the
 target's own result, end of stream consumes no provided buffer, a closed
 peer fails a later send, and a unix socket file outlives its listener until

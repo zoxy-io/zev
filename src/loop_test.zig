@@ -857,3 +857,117 @@ test "loop: under certain kernel pressure a transfer fails out of memory, and th
     try loop.run();
     try testing.expectEqualStrings("hi", aimed.buffer[0..try aimed.received.?.value]);
 }
+
+/// A loop whose run may end with stranded ops still armed, which `deinit`
+/// refuses: its tables live in an arena the test frees instead.
+fn initStranding(loop: *Io, arena: *std.heap.ArenaAllocator, faults: Simulator.Faults) !types.Listener {
+    try loop.init(arena.allocator(), options(8, faults));
+    return loop.listen(&loopback, .{ .backlog = 4, .reuse_port = false });
+}
+
+test "loop: a stranded waiting op never delivers, and its cancel lands having found nothing" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var loop: Io = undefined;
+    const listener = try initStranding(&loop, &arena, Simulator.Faults.none);
+    const address: types.Address = .{ .ip = loop.listenerAddress(listener) };
+    var aimed: Aimed = .{};
+    try aimed.connectPair(&loop, &address, listener);
+    const client = try aimed.connected.?.value;
+    const server = try aimed.accepted.?.value;
+
+    loop.recv(Aimed, .recv, &aimed, server, &aimed.buffer, Aimed.onRecv);
+    try loop.tick(.nowait);
+    try testing.expect(loop.backend.hasPending(.recv));
+    try testing.expectEqual(@as(u32, 1), loop.backend.strandPending(.recv));
+    try testing.expect(!loop.backend.hasPending(.recv));
+    try testing.expectEqual(@as(u32, 0), loop.backend.strandPending(.recv));
+    // Data arrives and the receive still never sees it.
+    loop.send(Aimed, .send, &aimed, client, "lost", Aimed.onSend);
+    try testing.expectError(error.Deadlock, loop.run());
+    try testing.expectEqual(@as(u32, 4), try aimed.sent.?.value);
+    try testing.expect(aimed.received == null);
+    loop.cancel(Aimed, .recv, &aimed);
+    try testing.expectError(error.Deadlock, loop.run());
+    try testing.expect(aimed.received == null);
+    try testing.expectEqual(@as(u32, 0), loop.cancels_in_flight);
+    try testing.expectEqual(@as(u32, 1), loop.ops_in_flight);
+    // It no longer counts against its socket, which closes.
+    loop.closeSocket(server);
+    loop.closeSocket(client);
+}
+
+test "loop: a strand takes a completion already queued, and a timer keeps the run going past it" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var faults = Simulator.Faults.none;
+    faults.delay_ns_max = std.time.ns_per_ms;
+    var loop: Io = undefined;
+    const listener = try initStranding(&loop, &arena, faults);
+    const address: types.Address = .{ .ip = loop.listenerAddress(listener) };
+    var aimed: Aimed = .{};
+    try aimed.connectPair(&loop, &address, listener);
+    const client = try aimed.connected.?.value;
+
+    // The send completes at once, and its completion waits out the delay.
+    loop.send(Aimed, .send, &aimed, client, "gone", Aimed.onSend);
+    try loop.tick(.nowait);
+    try testing.expect(loop.backend.hasPending(.send));
+    try testing.expectEqual(@as(u32, 1), loop.backend.strandPending(.send));
+    // A watchdog's timer: the run is not a deadlock while it is armed.
+    var clock: Clock = .{ .loop = &loop };
+    loop.timerSet(Clock, .first, &clock, loop.now() + std.time.ns_per_s, Clock.onFirst);
+    try testing.expectError(error.Deadlock, loop.run());
+    try testing.expectEqualStrings("1", clock.order[0..clock.order_len]);
+    try testing.expect(aimed.sent == null);
+}
+
+test "loop: strandNext takes only the next op of its kinds, a cancel among them" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var loop: Io = undefined;
+    const listener = try initStranding(&loop, &arena, Simulator.Faults.none);
+    const listening: types.Address = .{ .ip = loop.listenerAddress(listener) };
+    loop.backend.blackHole(&listening);
+    var aimed: Aimed = .{};
+    loop.connect(Aimed, .dial, &aimed, &listening, Aimed.onConnect);
+    try loop.tick(.nowait);
+    try testing.expect(loop.backend.hasPending(.connect));
+
+    loop.backend.strandNext(.initMany(&.{ .write, .cancel }));
+    try testing.expect(loop.backend.strandedNext() == null);
+    loop.cancel(Aimed, .dial, &aimed);
+    try testing.expectEqual(@as(?Simulator.StrandKind, .cancel), loop.backend.strandedNext());
+    // The cancel never lands, and never reaches the dial, which still hangs.
+    try testing.expectError(error.Deadlock, loop.run());
+    try testing.expectEqual(@as(u32, 1), loop.cancels_in_flight);
+    try testing.expect(aimed.connected == null);
+    try testing.expect(loop.backend.hasPending(.connect));
+    try testing.expectEqual(@as(u32, 1), loop.backend.strandPending(.connect));
+    try testing.expect(!loop.backend.hasPending(.connect));
+
+    // The latch fired once: the next cancel lands as ever, finding nothing.
+    loop.cancel(Aimed, .dial, &aimed);
+    try testing.expectError(error.Deadlock, loop.run());
+    try testing.expectEqual(@as(u32, 1), loop.cancels_in_flight);
+}
+
+test "loop: strandNext on an op kind takes it at submit, before it reaches anything" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var loop: Io = undefined;
+    _ = try initStranding(&loop, &arena, Simulator.Faults.none);
+    const file = try loop.backend.fileCreate();
+    var datagrams: Datagrams = .{};
+    loop.backend.strandNext(.initOne(.write));
+    loop.write(Datagrams, .write, &datagrams, file, "never", Datagrams.onWrite);
+    try testing.expectEqual(@as(?Simulator.StrandKind, .write), loop.backend.strandedNext());
+    try testing.expect(!loop.backend.hasPending(.write));
+    try testing.expectError(error.Deadlock, loop.run());
+    try testing.expect(datagrams.written == null);
+    try testing.expectEqual(@as(usize, 0), loop.backend.fileBytes(file).len);
+
+    // Armed again, it forgets what it took and waits for the next.
+    loop.backend.strandNext(.initOne(.send_to));
+    try testing.expect(loop.backend.strandedNext() == null);
+}

@@ -136,6 +136,9 @@ pub const OpState = struct {
         pending,
         /// Its completion is decided and queued for delivery.
         scheduled,
+        /// Taken by a strand (`strandPending`, `strandNext`): it waits on
+        /// nothing and never completes, and a cancel finds nothing.
+        stranded,
     };
 };
 
@@ -309,6 +312,12 @@ set_option_faults_len: u8,
 /// Destinations a test black-holed (`blackHole`): every dial to one hangs.
 black_holes: [aimed_faults_max]Destination,
 black_holes_len: u8,
+/// Dials that wait on nothing (black-holed, or behind a full backlog),
+/// linked through `OpState.next`, so a strand can find them.
+hung_head: ?*OpState,
+/// The kinds `strandNext` waits for, and the kind it took once it has.
+strand_next: std.EnumSet(StrandKind),
+stranded_next: ?StrandKind,
 
 pub fn init(simulator: *Simulator, allocator: std.mem.Allocator, config: contract.Config(Options)) InitError!void {
     const options = config.backend;
@@ -354,6 +363,9 @@ pub fn init(simulator: *Simulator, allocator: std.mem.Allocator, config: contrac
         .set_option_faults_len = 0,
         .black_holes = undefined,
         .black_holes_len = 0,
+        .hung_head = null,
+        .strand_next = .empty,
+        .stranded_next = null,
     };
     errdefer allocator.free(simulator.event_pool);
     simulator.event_slots = try allocator.alloc(*Event, entries);
@@ -420,6 +432,7 @@ fn take(rest: *[]u8, bytes: usize) []u8 {
 pub fn deinit(simulator: *Simulator, allocator: std.mem.Allocator) void {
     assert(simulator.event_pool.len == simulator.event_slots.len);
     assert(simulator.deferred_head == null);
+    assert(simulator.hung_head == null);
     allocator.free(simulator.buffer_free);
     allocator.free(simulator.notifiers);
     allocator.free(simulator.files);
@@ -486,6 +499,11 @@ pub fn submit(simulator: *Simulator, user_data: u64, state: *OpState, operation:
     assert(user_data != types.cancel_user_data);
     assert(state.status == .idle);
     state.* = .{ .user_data = user_data, .operation = operation.*, .status = .pending };
+    if (simulator.takeStrandNext(StrandKind.of(operation.*))) {
+        // The backend took it and will never deliver it: nothing is attached.
+        state.status = .stranded;
+        return;
+    }
     switch (operation.*) {
         .none => unreachable,
         .accept => |args| simulator.submitAccept(state, args.listener),
@@ -538,6 +556,8 @@ fn runDeferred(simulator: *Simulator) void {
 pub fn cancel(simulator: *Simulator, target_user_data: u64, state: *OpState) void {
     assert(target_user_data != types.cancel_user_data);
     assert(state.user_data == target_user_data);
+    // A stranded cancel never lands, and never reaches its target either.
+    if (simulator.takeStrandNext(.cancel)) return;
     var cancel_result: i32 = -errnoValue(.not_found);
     if (state.status == .pending) {
         simulator.detach(state);
@@ -604,6 +624,12 @@ fn collect(simulator: *Simulator, completions: []types.Completion) u32 {
 /// An op leaving the simulator: its socket no longer counts it as armed.
 fn release(simulator: *Simulator, state: *OpState) void {
     assert(state.status == .scheduled);
+    simulator.unarm(state);
+}
+
+/// Its socket no longer counts the op: delivered, or stranded for good.
+fn unarm(simulator: *Simulator, state: *OpState) void {
+    assert(state.status == .scheduled or state.status == .pending);
     switch (state.operation) {
         .recv, .recv_select, .send => {
             const stream = &simulator.streams[streamIndex(streamSocketOf(&state.operation))];
@@ -678,9 +704,9 @@ fn detach(simulator: *Simulator, state: *OpState) void {
             const notifier: *NotifierState = @ptrCast(@alignCast(args.notifier));
             if (notifier.waiter == state) notifier.waiter = null;
         },
-        // A black-holed dial waits on nothing; a deferred op is skipped by
-        // `runDeferred` once it is no longer pending.
-        .connect, .send_to, .write => {},
+        .connect => simulator.unhang(state),
+        // A deferred op is skipped by `runDeferred` once it is no longer pending.
+        .send_to, .write => {},
         .none => unreachable,
     }
 }
@@ -703,7 +729,7 @@ fn submitConnect(simulator: *Simulator, state: *OpState, address: *const types.A
     assert(simulator.streams.len >= 2);
     const faults = simulator.options.faults;
     // A test's aim first, and no draw for it: a black hole, then a fault.
-    if (simulator.blackHoled(address)) return;
+    if (simulator.blackHoled(address)) return simulator.hang(state);
     if (simulator.takeDialFault(address)) |code| return simulator.complete(state, -errnoValue(code), 0);
     const listener = simulator.routeListener(address) orelse {
         return simulator.complete(state, -errnoValue(.refused), 0);
@@ -711,7 +737,7 @@ fn submitConnect(simulator: *Simulator, state: *OpState, address: *const types.A
     if (simulator.chance(faults.refuse_ppm)) return simulator.complete(state, -errnoValue(.refused), 0);
     if (simulator.chance(faults.unreachable_ppm)) return simulator.complete(state, -errnoValue(.unreachable_host), 0);
     // A full backlog drops the handshake, as a kernel drops the SYN.
-    if (simulator.chance(faults.black_hole_ppm) or listener.backlog_len == listener.backlog_max) return;
+    if (simulator.chance(faults.black_hole_ppm) or listener.backlog_len == listener.backlog_max) return simulator.hang(state);
     const client = simulator.allocStream() orelse return simulator.complete(state, -errnoValue(.out_of_memory), 0);
     const server = simulator.allocStream() orelse {
         simulator.streams[client].open = false;
@@ -1678,6 +1704,209 @@ fn takeSetOptionFault(simulator: *Simulator) types.SetOptionError!void {
     simulator.set_option_faults_len -= 1;
     simulator.sync_errno = @backingInt(code);
     return error.Unexpected;
+}
+
+// --- Strands ---------------------------------------------------------------
+//
+// Ops the backend took and will never deliver: the class of kernel bug a
+// caller's watchdog and drain backstop exist for, and the one thing nothing
+// else here produces, since everything else completes. A stranded op stays
+// armed in the generic layer forever, so its owner never drains, and a
+// cancel of it lands having found nothing, as io_uring's does for an op it
+// lost. It no longer counts against its socket, which may close: it can
+// never complete against whatever reuses the slot. A stranded accept or
+// dial whose completion was already queued holds a connection no one will
+// ever close, as a lost one would; it counts against `sockets_max` for the
+// rest of the run. Like an aimed fault, a strand draws nothing.
+
+/// What a strand takes: an op of one of zev's kinds, or a cancel.
+pub const StrandKind = enum(u8) {
+    accept,
+    connect,
+    recv,
+    recv_select,
+    send,
+    recv_from,
+    send_to,
+    write,
+    wait,
+    cancel,
+
+    pub fn of(operation: types.Operation) StrandKind {
+        const kind: types.Kind = operation;
+        assert(kind != .none);
+        return @fromBackingInt(@intCast(@backingInt(kind) - 1));
+    }
+};
+
+comptime {
+    // `types.Kind`'s tags after `none`, in its order, and then `cancel`.
+    const kinds = @typeInfo(types.Kind).@"enum".field_names;
+    const strands = @typeInfo(StrandKind).@"enum".field_names;
+    assert(strands.len == kinds.len);
+    for (kinds[1..], strands[0 .. strands.len - 1]) |kind, strand| assert(std.mem.eql(u8, kind, strand));
+}
+
+/// Strand every op of `kind` the backend holds now, waiting or with its
+/// completion already queued: none of them will ever deliver. Returns how
+/// many it took.
+pub fn strandPending(simulator: *Simulator, kind: StrandKind) u32 {
+    assert(simulator.events.count <= simulator.events.capacity());
+    const stranded = simulator.sweepWaiting(kind, true) + simulator.strandQueued(kind);
+    assert(!simulator.hasPending(kind));
+    return stranded;
+}
+
+/// Strand the next op submitted of any kind in `kinds`, and only that one:
+/// an arming that has not happened yet, such as the cancel a teardown
+/// submits once it is under way. `strandedNext` says what it took.
+/// Arming it again forgets what the last one took.
+pub fn strandNext(simulator: *Simulator, kinds: std.EnumSet(StrandKind)) void {
+    assert(kinds.count() >= 1);
+    assert(simulator.strand_next.count() == 0);
+    simulator.strand_next = kinds;
+    simulator.stranded_next = null;
+}
+
+pub fn strandedNext(simulator: *const Simulator) ?StrandKind {
+    assert(simulator.stranded_next == null or simulator.strand_next.count() == 0);
+    return simulator.stranded_next;
+}
+
+/// Whether the backend holds an op of `kind` that may still deliver. Not
+/// `*const`: it shares its walk with `strandPending`, which changes nothing
+/// here.
+pub fn hasPending(simulator: *Simulator, kind: StrandKind) bool {
+    assert(simulator.events.count <= simulator.events.capacity());
+    for (simulator.events.nodes[0..simulator.events.count]) |event| {
+        if (eventKind(event) == kind) return true;
+    }
+    return simulator.sweepWaiting(kind, false) != 0;
+}
+
+fn takeStrandNext(simulator: *Simulator, kind: StrandKind) bool {
+    if (!simulator.strand_next.contains(kind)) return false;
+    assert(simulator.stranded_next == null);
+    simulator.strand_next = .empty;
+    simulator.stranded_next = kind;
+    return true;
+}
+
+fn eventKind(event: *const Event) StrandKind {
+    const state = event.op orelse {
+        assert(event.user_data == types.cancel_user_data);
+        return .cancel;
+    };
+    assert(state.status == .scheduled);
+    return StrandKind.of(state.operation);
+}
+
+/// Strand the completions of `kind` already queued: out of the event heap,
+/// never delivered.
+fn strandQueued(simulator: *Simulator, kind: StrandKind) u32 {
+    assert(simulator.events.count <= simulator.event_pool.len);
+    var stranded: u32 = 0;
+    var index: u32 = 0;
+    // Bounded by the heap: each pass removes a node or moves on, and the
+    // scan restarts at most once per node removed.
+    while (index < simulator.events.count) {
+        const event = simulator.events.nodes[index];
+        if (eventKind(event) != kind) {
+            index += 1;
+            continue;
+        }
+        // Removal sifts the last node into `index`, up or down, possibly
+        // past where the scan has been: start it again.
+        simulator.events.remove(event);
+        assert(event.heap_index == heap_module.index_none);
+        index = 0;
+        if (event.op) |state| {
+            simulator.release(state);
+            state.status = .stranded;
+        }
+        simulator.freeEvent(event);
+        stranded += 1;
+    }
+    assert(stranded <= simulator.event_pool.len);
+    return stranded;
+}
+
+/// The ops of `kind` still waiting on their resource, stranding each when
+/// `strand`. Each table is walked where its ops wait; a list is read ahead
+/// of each node, since stranding one unlinks it.
+fn sweepWaiting(simulator: *Simulator, kind: StrandKind, comptime strand: bool) u32 {
+    assert(simulator.streams.len == simulator.options.sockets_max);
+    assert(simulator.listeners.len == simulator.options.listeners_max);
+    var found: u32 = 0;
+    switch (kind) {
+        .cancel => {},
+        .accept => for (simulator.listeners) |*listener| {
+            if (listener.accept_op) |state| found += simulator.sweepOne(state, strand);
+        },
+        .recv, .recv_select => for (simulator.streams) |*stream| {
+            const state = stream.recv_op orelse continue;
+            if (StrandKind.of(state.operation) == kind) found += simulator.sweepOne(state, strand);
+        },
+        .send => for (simulator.streams) |*stream| {
+            if (stream.send_op) |state| found += simulator.sweepOne(state, strand);
+        },
+        .wait => for (simulator.notifiers) |slot| {
+            const notifier = slot orelse continue;
+            if (notifier.waiter) |state| found += simulator.sweepOne(state, strand);
+        },
+        .recv_from => for (simulator.udp) |*entry| {
+            found += simulator.sweepList(entry.recv_head, kind, strand);
+        },
+        .connect => found += simulator.sweepList(simulator.hung_head, kind, strand),
+        .send_to, .write => found += simulator.sweepList(simulator.deferred_head, kind, strand),
+    }
+    return found;
+}
+
+fn sweepList(simulator: *Simulator, head: ?*OpState, kind: StrandKind, comptime strand: bool) u32 {
+    assert(kind != .cancel);
+    var found: u32 = 0;
+    var node = head;
+    while (node) |state| { // lint:unbounded-ok — a list of armed ops, at most ops_max long.
+        // Linked means submitted: never idle, whatever became of it since.
+        assert(state.status != .idle);
+        node = state.next;
+        // A deferred op already cancelled stays linked until the next reap.
+        if (state.status != .pending or StrandKind.of(state.operation) != kind) continue;
+        found += simulator.sweepOne(state, strand);
+    }
+    return found;
+}
+
+fn sweepOne(simulator: *Simulator, state: *OpState, comptime strand: bool) u32 {
+    assert(state.status == .pending);
+    if (!strand) return 1;
+    simulator.detach(state);
+    simulator.unarm(state);
+    state.status = .stranded;
+    return 1;
+}
+
+/// A dial that waits on nothing: on the hung list, where a cancel or a
+/// strand finds it.
+fn hang(simulator: *Simulator, state: *OpState) void {
+    assert(state.status == .pending);
+    assert(state.next == null);
+    state.next = simulator.hung_head;
+    simulator.hung_head = state;
+}
+
+fn unhang(simulator: *Simulator, state: *OpState) void {
+    assert(state.status == .pending);
+    assert(simulator.hung_head != null);
+    var link = &simulator.hung_head;
+    while (link.*) |node| : (link = &node.next) { // lint:unbounded-ok — hung dials, at most ops_max.
+        if (node != state) continue;
+        link.* = node.next;
+        node.next = null;
+        return;
+    }
+    @panic("zev simulator: a pending dial is not on the hung list");
 }
 
 /// xoshiro256**, seeded through SplitMix64: written out here rather than
