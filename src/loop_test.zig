@@ -373,6 +373,30 @@ fn sendOne(faults: Simulator.Faults, receives: u8, receiver: *Receiver, payload:
     try testing.expectEqual(@as(u32, @intCast(payload.len)), try datagrams.sent.?.value);
 }
 
+test "loop: under certain loss a datagram never arrives, and its send still completes" {
+    var faults = Simulator.Faults.none;
+    faults.drop_ppm = 1_000_000;
+    var loop: Io = undefined;
+    try loop.init(testing.allocator, options(6, faults));
+    defer loop.deinit(testing.allocator);
+    const listening = try loop.udpBind(&loopback.ip);
+    defer loop.closeUdp(listening);
+    const sending = try loop.udpBind(&loopback.ip);
+    defer loop.closeUdp(sending);
+    var receiver: Receiver = .{};
+    receiver.arm(&loop, listening, 1);
+    var datagrams: Datagrams = .{};
+    const to = loop.udpAddress(listening);
+    loop.sendTo(Datagrams, .transmit, &datagrams, sending, "gone", 0, &to, Datagrams.onTransmit);
+    // The network ate it: the receive waits on, and only its cancel ends it.
+    try testing.expectError(error.Deadlock, loop.run());
+    try testing.expectEqual(@as(u32, 4), try datagrams.sent.?.value);
+    try testing.expect(receiver.got[0] == null);
+    loop.cancel(Receiver, .first, &receiver);
+    try loop.run();
+    try testing.expectError(error.Canceled, receiver.got[0].?.value);
+}
+
 test "loop: the simulator delivers a duplicated datagram to two receives" {
     var faults = Simulator.Faults.none;
     faults.duplicate_ppm = 1_000_000;
