@@ -3,6 +3,9 @@
 //! decrease-key are O(log n) with no search. The slot array is the
 //! caller's, sized once at init: the heap never allocates (§7).
 //!
+//! A sift moves a hole rather than swapping at every level: each node it
+//! passes is stored once, and the sifting node once at the end.
+//!
 //! The sequence tiebreak makes the order of equal keys a property of the
 //! library, so the simulator reproduces it exactly (§6).
 
@@ -27,8 +30,23 @@ pub fn Heap(comptime Node: type) type {
         nodes: []*Node,
         count: u32,
 
+        /// Children per node: binary, on measurement (#7). On the bench host
+        /// (Intel Core Ultra 7 258V, Linux 7.2.15), timer churn at 4,096
+        /// timers ran 4.4% faster than with swapping sifts when a binary
+        /// heap moves a hole, and only 2.1% faster when a 4-ary one does:
+        /// its `siftDown` compares four children per level, each through a
+        /// node pointer, which costs removal more than the halved height
+        /// saves decrease-key.
+        const arity: u32 = 2;
+
+        comptime {
+            assert(arity >= 2);
+        }
+
         pub fn init(slots: []*Node) Self {
             assert(slots.len <= index_none);
+            // `siftDown` computes `slot * arity + 1 + arity` in u32.
+            assert(slots.len <= (index_none - 1) / arity);
             return .{ .nodes = slots, .count = 0 };
         }
 
@@ -89,45 +107,51 @@ pub fn Heap(comptime Node: type) type {
             node.heap_index = slot;
         }
 
+        /// Moves `start`'s node up by shifting each later parent down into
+        /// the hole, then stores the node once.
         fn siftUp(heap: *Self, start: u32) void {
             assert(start < heap.count);
-            assert(heap.nodes[start].heap_index == start);
+            const node = heap.nodes[start];
+            assert(node.heap_index == start);
             var slot = start;
-            // Bounded by the tree's height: each pass halves `slot`.
+            // Bounded by the tree's height: each pass divides `slot` by the arity.
             while (slot > 0) {
-                const parent = (slot - 1) / 2;
-                if (!before(heap.nodes[slot], heap.nodes[parent])) break;
-                heap.swap(slot, parent);
+                const parent = (slot - 1) / arity;
+                const above = heap.nodes[parent];
+                if (!before(node, above)) break;
+                heap.place(above, slot);
                 slot = parent;
             }
+            heap.place(node, slot);
+            assert(heap.nodes[slot] == node);
         }
 
+        /// Moves `start`'s node down by shifting its earliest child up into
+        /// the hole at each level, then stores the node once. The node's
+        /// `heap_index` still names `start` meanwhile: `before` asserts it
+        /// is not `index_none`, and nothing outside the sift runs.
         fn siftDown(heap: *Self, start: u32) void {
             assert(start < heap.count);
-            assert(heap.nodes[start].heap_index == start);
+            const node = heap.nodes[start];
+            assert(node.heap_index == start);
             var slot = start;
-            // Bounded by the tree's height: each pass at least doubles `slot`.
-            while (true) { // lint:unbounded-ok — `slot` at least doubles each pass and stops below `count`.
-                const left = slot * 2 + 1;
-                if (left >= heap.count) break;
-                const right = left + 1;
-                var child = left;
-                if (right < heap.count and before(heap.nodes[right], heap.nodes[left])) {
-                    child = right;
+            while (true) { // lint:unbounded-ok — `slot` at least multiplies by the arity each pass and stops below `count`.
+                const first = slot * arity + 1;
+                if (first >= heap.count) break;
+                const end = @min(first + arity, heap.count);
+                var child = first;
+                var index = first + 1;
+                // Bounded by the arity: at most `arity - 1` siblings.
+                while (index < end) : (index += 1) {
+                    if (before(heap.nodes[index], heap.nodes[child])) child = index;
                 }
-                if (!before(heap.nodes[child], heap.nodes[slot])) break;
-                heap.swap(slot, child);
+                const below = heap.nodes[child];
+                if (!before(below, node)) break;
+                heap.place(below, slot);
                 slot = child;
             }
-        }
-
-        fn swap(heap: *Self, a: u32, b: u32) void {
-            assert(a < heap.count);
-            assert(b < heap.count);
-            const node_a = heap.nodes[a];
-            const node_b = heap.nodes[b];
-            heap.place(node_b, a);
-            heap.place(node_a, b);
+            heap.place(node, slot);
+            assert(heap.nodes[slot] == node);
         }
 
         fn before(a: *const Node, b: *const Node) bool {
@@ -181,4 +205,50 @@ test "heap: remove from the middle and decrease a key" {
     try std.testing.expectEqual(&nodes[3], heap.pop());
     try std.testing.expectEqual(&nodes[4], heap.pop());
     try std.testing.expectEqual(@as(u32, 0), heap.count);
+}
+
+test "heap: seeded inserts, removes and decreases keep every slot and the order" {
+    const count = 64;
+    var slots: [count]*TestNode = undefined;
+    var heap = Heap(TestNode).init(&slots);
+    var nodes: [count]TestNode = undefined;
+    for (&nodes, 0..) |*node, index| node.* = .{ .key_ns = 0, .sequence = @intCast(index) };
+    var prng = std.Random.DefaultPrng.init(0x7e5);
+    const random = prng.random();
+    var live: u32 = 0;
+    for (0..4096) |_| {
+        const node = &nodes[random.uintLessThan(u32, count)];
+        if (node.heap_index == index_none) {
+            // Few distinct keys, so the sequence tiebreak is exercised.
+            node.key_ns = random.uintLessThan(u64, 16);
+            heap.insert(node);
+            live += 1;
+        } else if (random.boolean()) {
+            heap.remove(node);
+            try std.testing.expectEqual(index_none, node.heap_index);
+            live -= 1;
+        } else if (node.key_ns > 0) {
+            node.key_ns -= 1;
+            heap.decreased(node);
+        }
+        try std.testing.expectEqual(live, heap.count);
+        for (slots[0..heap.count], 0..) |slotted, slot| {
+            try std.testing.expectEqual(@as(u32, @intCast(slot)), slotted.heap_index);
+            // No node orders before its parent.
+            if (slot > 0) try std.testing.expect(!ordersBefore(slotted, slots[(slot - 1) / 2]));
+        }
+    }
+    var popped: u32 = 0;
+    var previous: ?*TestNode = null;
+    while (heap.count != 0) : (popped += 1) {
+        const top = heap.pop();
+        if (previous) |earlier| try std.testing.expect(ordersBefore(earlier, top));
+        previous = top;
+    }
+    try std.testing.expectEqual(live, popped);
+}
+
+fn ordersBefore(a: *const TestNode, b: *const TestNode) bool {
+    if (a.key_ns != b.key_ns) return a.key_ns < b.key_ns;
+    return a.sequence < b.sequence;
 }
