@@ -208,11 +208,15 @@ Odds cannot say "this one", so a test can also aim a fault at the next
 operation of a kind: `failNextAccept` on a listener (the connection stays
 queued), `failNextDial` to a destination (one-shot, several in turn),
 `blackHole` for a destination (every dial hangs until cancelled, whether
-anything listens or not), `failNextSetOption`, and `failNextTransfer` on a
-socket (its next receive or send, failed as soon as it is armed). Each
-fails with the errno the test names, from the simulator's own `Errno`, so
-what is exercised is the caller's mapping of zev's error classes; none
-draws from the PRNG, so aiming one moves no other fate.
+anything listens or not), `failNextSetOption`, `failNextTransfer` on a
+socket (its next receive or send, failed as soon as it is armed), and
+`failNextWrite` on a file (writing nothing). Each fails with the errno
+the test names, from the simulator's own `Errno`, so what is exercised is
+the caller's mapping of zev's error classes; none draws from the PRNG, so
+aiming one moves no other fate. `stallWrites` makes a file a slow disk:
+each write's bytes land when it is performed and its completion comes a
+set time later, writes stalling side by side, a cancel too late to stop
+one finding nothing.
 
 Everything above completes, which is faithful to io_uring and blind to the
 class of bug a caller's watchdog and drain backstop exist for: an op the

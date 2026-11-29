@@ -261,6 +261,10 @@ const FileEntry = struct {
     open: bool = false,
     bytes: []u8 = &.{},
     len: u32 = 0,
+    /// How much later than otherwise each write completes (`stallWrites`).
+    stall_ns: u64 = 0,
+    /// A test's fault for the next write (`failNextWrite`).
+    fault: ?Errno = null,
 };
 
 options: Options,
@@ -564,7 +568,7 @@ pub fn cancel(simulator: *Simulator, target_user_data: u64, state: *OpState) voi
         simulator.complete(state, -errnoValue(.canceled), 0);
         cancel_result = 0;
     }
-    simulator.schedule(null, types.cancel_user_data, cancel_result, 0);
+    simulator.schedule(null, types.cancel_user_data, cancel_result, 0, 0);
 }
 
 /// Hand back the completions due by `wait_ns` from now — advancing the
@@ -651,19 +655,25 @@ fn udpRelease(simulator: *Simulator, socket: types.UdpSocket) void {
 
 /// Decide an op's result now and queue it for delivery after a delay.
 fn complete(simulator: *Simulator, state: *OpState, result: i32, flags: u32) void {
+    simulator.completeAfter(state, result, flags, 0);
+}
+
+/// `complete`, with the delivery a further `after_ns` away: a slow device.
+fn completeAfter(simulator: *Simulator, state: *OpState, result: i32, flags: u32, after_ns: u64) void {
     assert(result > -4096);
     assert(state.status == .pending);
     state.status = .scheduled;
-    simulator.schedule(state, state.user_data, result, flags);
+    simulator.schedule(state, state.user_data, result, flags, after_ns);
 }
 
-fn schedule(simulator: *Simulator, state: ?*OpState, user_data: u64, result: i32, flags: u32) void {
+fn schedule(simulator: *Simulator, state: ?*OpState, user_data: u64, result: i32, flags: u32, after_ns: u64) void {
     assert(simulator.event_free < simulator.event_pool.len);
+    assert(after_ns <= stall_ns_max);
     const event = &simulator.event_pool[simulator.event_free];
     simulator.event_free = event.next_free;
     const delay = if (simulator.options.faults.delay_ns_max == 0) 0 else simulator.prng.below(simulator.options.faults.delay_ns_max + 1);
     event.* = .{
-        .key_ns = simulator.now_ns + delay,
+        .key_ns = simulator.now_ns + after_ns + delay,
         .sequence = simulator.event_sequence,
         .user_data = user_data,
         .result = result,
@@ -1249,13 +1259,17 @@ fn submitWrite(simulator: *Simulator, state: *OpState, handle: types.File, bytes
     assert(state.status == .pending);
     const file = &simulator.files[@intCast(@backingInt(handle))];
     assert(file.open);
+    if (file.fault) |code| {
+        file.fault = null;
+        return simulator.completeAfter(state, -errnoValue(code), 0, file.stall_ns);
+    }
     const room = file.bytes.len - file.len;
     // A full disk is an error, not a zero-byte write a caller would retry.
-    if (room == 0) return simulator.complete(state, -errnoValue(.no_space), 0);
+    if (room == 0) return simulator.completeAfter(state, -errnoValue(.no_space), 0, file.stall_ns);
     const moved = @min(room, bytes.len);
     @memcpy(file.bytes[file.len..][0..moved], bytes[0..moved]);
     file.len += @intCast(moved);
-    simulator.complete(state, @intCast(moved), 0);
+    simulator.completeAfter(state, @intCast(moved), 0, file.stall_ns);
 }
 
 fn submitWait(simulator: *Simulator, state: *OpState, notifier: *NotifierState) void {
@@ -1533,9 +1547,39 @@ pub fn fileCreate(simulator: *Simulator) error{SystemResources}!types.File {
         if (file.open) continue;
         file.open = true;
         file.len = 0;
+        // A reused slot keeps nothing a test aimed at its last file.
+        file.stall_ns = 0;
+        file.fault = null;
         return @fromBackingInt(@as(i32, @intCast(index)));
     }
     return error.SystemResources;
+}
+
+/// The longest a completion is held back on purpose (a write stall): a
+/// device slower than this is a dead one, and a test says so with a fault.
+pub const stall_ns_max: u64 = std.time.ns_per_hour;
+
+/// Every write to the file from now on completes `stall_ns` later than it
+/// would: a slow disk. Its bytes land when the write is performed, its
+/// completion after the stall, so the file shows a write before its caller
+/// hears of it; a cancel after the write is performed finds nothing, as
+/// io_uring's does a write already running (EALREADY). A failure stalls
+/// too. Writes stall side by side, not in turn. Zero ends the stall.
+pub fn stallWrites(simulator: *Simulator, handle: types.File, stall_ns: u64) void {
+    assert(stall_ns <= stall_ns_max);
+    const file = &simulator.files[@intCast(@backingInt(handle))];
+    assert(file.open);
+    file.stall_ns = stall_ns;
+}
+
+/// The next write to the file fails with `code` (`.io` for EIO, `.no_space`
+/// for ENOSPC), writing nothing. One at a time per file.
+pub fn failNextWrite(simulator: *Simulator, handle: types.File, code: Errno) void {
+    assert(code != .canceled);
+    const file = &simulator.files[@intCast(@backingInt(handle))];
+    assert(file.open);
+    assert(file.fault == null);
+    file.fault = code;
 }
 
 /// Everything written to a virtual file so far.

@@ -971,3 +971,87 @@ test "loop: strandNext on an op kind takes it at submit, before it reaches anyth
     loop.backend.strandNext(.initOne(.send_to));
     try testing.expect(loop.backend.strandedNext() == null);
 }
+
+test "loop: a stalled file's writes complete late, side by side, and its bytes land at once" {
+    var loop: Io = undefined;
+    try loop.init(testing.allocator, options(9, Simulator.Faults.none));
+    defer loop.deinit(testing.allocator);
+    const file = try loop.backend.fileCreate();
+    loop.backend.stallWrites(file, 30 * std.time.ns_per_ms);
+    var first: Datagrams = .{};
+    var second: Datagrams = .{};
+    const start = loop.now();
+    loop.write(Datagrams, .write, &first, file, "one ", Datagrams.onWrite);
+    loop.write(Datagrams, .write, &second, file, "two", Datagrams.onWrite);
+    try loop.tick(.nowait);
+    // Performed: the bytes are in the file, and the completions are owed.
+    try testing.expectEqualStrings("one two", loop.backend.fileBytes(file));
+    try testing.expect(first.written == null and second.written == null);
+    try loop.run();
+    try testing.expectEqual(@as(u32, 4), try first.written.?.value);
+    try testing.expectEqual(@as(u32, 3), try second.written.?.value);
+    // Side by side: one stall for both, not two in turn.
+    try testing.expectEqual(start + 30 * std.time.ns_per_ms, loop.now());
+
+    loop.backend.stallWrites(file, 0);
+    loop.write(Datagrams, .write, &first, file, "!", Datagrams.onWrite);
+    try loop.run();
+    try testing.expectEqual(start + 30 * std.time.ns_per_ms, loop.now());
+}
+
+test "loop: an aimed write fault fails the next write with its errno, writing nothing, then none" {
+    var loop: Io = undefined;
+    try loop.init(testing.allocator, options(9, Simulator.Faults.none));
+    defer loop.deinit(testing.allocator);
+    const file = try loop.backend.fileCreate();
+    var datagrams: Datagrams = .{};
+    const prng = loop.backend.prng.state;
+    for ([_]Simulator.Errno{ .io, .no_space }, [_]types.ErrorClass{ .io, .other }) |code, class| {
+        loop.backend.failNextWrite(file, code);
+        loop.write(Datagrams, .write, &datagrams, file, "lost", Datagrams.onWrite);
+        try loop.run();
+        try testing.expectError(error.Unexpected, datagrams.written.?.value);
+        try testing.expectEqual(class, Io.errorClass(datagrams.written.?.errno));
+        try testing.expectEqual(@as(usize, 0), loop.backend.fileBytes(file).len);
+    }
+    try testing.expectEqualSlices(u64, &prng, &loop.backend.prng.state);
+    loop.write(Datagrams, .write, &datagrams, file, "kept", Datagrams.onWrite);
+    try loop.run();
+    try testing.expectEqualStrings("kept", loop.backend.fileBytes(file));
+}
+
+test "loop: a cancel after a stalled write is performed finds nothing, and the write delivers once" {
+    var faults = Simulator.Faults.none;
+    faults.delay_ns_max = std.time.ns_per_ms;
+    var loop: Io = undefined;
+    try loop.init(testing.allocator, options(9, faults));
+    defer loop.deinit(testing.allocator);
+    const file = try loop.backend.fileCreate();
+    loop.backend.stallWrites(file, 30 * std.time.ns_per_ms);
+    var writer: Datagrams = .{};
+    loop.write(Datagrams, .write, &writer, file, "done", Datagrams.onWrite);
+    try loop.tick(.nowait);
+    try testing.expectEqualStrings("done", loop.backend.fileBytes(file));
+    const cancels = loop.counters.cancel_completions;
+    loop.cancel(Datagrams, .write, &writer);
+    try loop.run();
+    try testing.expectEqual(cancels + 1, loop.counters.cancel_completions);
+    try testing.expectEqual(@as(u32, 4), try writer.written.?.value);
+
+    // A failure waits out the stall as well; and a reused slot forgets both.
+    const start = loop.now();
+    loop.backend.failNextWrite(file, .io);
+    loop.write(Datagrams, .write, &writer, file, "lost", Datagrams.onWrite);
+    try loop.run();
+    try testing.expectError(error.Unexpected, writer.written.?.value);
+    try testing.expect(loop.now() >= start + 30 * std.time.ns_per_ms);
+    loop.backend.failNextWrite(file, .no_space);
+    loop.backend.testFileClose(file, "unused");
+    const reused = try loop.backend.fileCreate();
+    try testing.expectEqual(file, reused);
+    const again = loop.now();
+    loop.write(Datagrams, .write, &writer, reused, "fresh", Datagrams.onWrite);
+    try loop.run();
+    try testing.expectEqual(@as(u32, 5), try writer.written.?.value);
+    try testing.expect(loop.now() < again + 30 * std.time.ns_per_ms);
+}
