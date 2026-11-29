@@ -242,6 +242,16 @@ generic layer's and never reach the backend, so a strand cannot take one.
 `zig build sim` strands one kind on one seed in eight and checks that each
 owner left holding a stranded op reached its own backstop.
 
+Two things zoxy's own simulator did that this one does not: deliver a
+random-size batch drawn from a shuffle of everything ready, and bias short
+transfers toward one byte and toward the whole length. Neither is a knob
+here, on measurement (#13): zoxy's sweep, moved onto this simulator
+(zoxy-io/zoxy#509), reaches every rung of its census that it reached
+before, with the same exemptions, and two branches its old simulator
+never did, with per-completion delays standing in for the shuffle. The
+one-byte deliveries parsers break on are zoxy's directed tests'. A gap in
+either that the sweep shows later is the evidence for adding one.
+
 It is never kinder than the kernel: a cancel that loses the race leaves the
 target's own result, end of stream consumes no provided buffer, a closed
 peer fails a later send, and a unix socket file outlives its listener until
