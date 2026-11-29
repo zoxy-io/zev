@@ -28,15 +28,16 @@ zev — the report's first adoption step — is `src/io/ZevIo.zig` on zoxy's
 scenarios and its live gate (`smoke` and `smoke-release`) pass on it over
 kqueue, and over io_uring on both architectures. Not yet done:
 
-- the A/B the adapter exists for, on the Linux bench host. A first run of
-  zoxy's benchmark (`bench/run.zig`, ReleaseSafe, interleaved libxev /
-  zev / libxev / zev, 3 s per run) in a container on Linux 7.2 (aarch64,
-  OrbStack, not a quiet host) found no difference beyond run-to-run
-  spread: every fixed-rate band overlaps, overload capacity was 8,524 and
-  8,542 req/s on libxev against 8,507 and 8,134 on zev, every drain was
-  clean, and zev's memory budget is 74 KiB (0.03%) larger. The verdict
-  needs the bench host (below); zev's own scenarios have no libxev twin
-  either;
+- merging the adapter. The A/B it exists for ran on the bench host (#2):
+  zoxy's benchmark (`bench/run.zig`, ReleaseSafe, five ABBA rounds of
+  10 s per band) found no zoxy band where zev regresses under the
+  guard's rule, every drain clean, and zev's memory budget 74 KiB
+  (0.03%) larger. The run rules out a large regression, not a small one:
+  its latency thresholds are 15–125%, as noisy as the rows that never
+  touch zoxy, and its overload row is fixed by the admission ratio
+  (5,003 req/s on both), not by the loop. What is left is rebasing
+  `zev-adapter` onto zoxy `main` and its PR; zev's own scenarios have no
+  libxev twin yet (#4);
 - making zoxy-io/zev public: zoxy's `zev-adapter` branch pins zev by
   content hash at 3102a73, and a machine without access to the private
   repository cannot fetch it (only `-Dio-backend=zev` builds ask);
