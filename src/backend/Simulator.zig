@@ -265,6 +265,8 @@ const FileEntry = struct {
     stall_ns: u64 = 0,
     /// A test's fault for the next write (`failNextWrite`).
     fault: ?Errno = null,
+    /// The odds a write moves fewer bytes than it asked (`shortWrites`).
+    short_ppm: u32 = 0,
 };
 
 options: Options,
@@ -923,9 +925,14 @@ fn finishSend(simulator: *Simulator, stream: *Stream, state: *OpState, result: i
 /// How many of `available` bytes one transfer moves: all of them, or under
 /// the partial fault a uniform draw from [1, available).
 fn transferLength(simulator: *Simulator, available: usize) usize {
-    assert(simulator.options.faults.partial_ppm <= 1_000_000);
+    return simulator.shortLength(available, simulator.options.faults.partial_ppm);
+}
+
+/// All of `available`, or under `ppm` odds a uniform draw from [1, it).
+fn shortLength(simulator: *Simulator, available: usize, ppm: u32) usize {
+    assert(ppm <= 1_000_000);
     assert(available >= 1);
-    if (available == 1 or !simulator.chance(simulator.options.faults.partial_ppm)) return available;
+    if (available == 1 or !simulator.chance(ppm)) return available;
     return 1 + simulator.prng.below(available - 1);
 }
 
@@ -1281,7 +1288,7 @@ fn submitWrite(simulator: *Simulator, state: *OpState, handle: types.File, bytes
     const room = file.bytes.len - file.len;
     // A full disk is an error, not a zero-byte write a caller would retry.
     if (room == 0) return simulator.completeAfter(state, -errnoValue(.no_space), 0, file.stall_ns);
-    const moved = @min(room, bytes.len);
+    const moved = simulator.shortLength(@min(room, bytes.len), file.short_ppm);
     @memcpy(file.bytes[file.len..][0..moved], bytes[0..moved]);
     file.len += @intCast(moved);
     simulator.completeAfter(state, @intCast(moved), 0, file.stall_ns);
@@ -1565,6 +1572,7 @@ pub fn fileCreate(simulator: *Simulator) error{SystemResources}!types.File {
         // A reused slot keeps nothing a test aimed at its last file.
         file.stall_ns = 0;
         file.fault = null;
+        file.short_ppm = 0;
         return @fromBackingInt(@as(i32, @intCast(index)));
     }
     return error.SystemResources;
@@ -1585,6 +1593,17 @@ pub fn stallWrites(simulator: *Simulator, handle: types.File, stall_ns: u64) voi
     const file = &simulator.files[@intCast(@backingInt(handle))];
     assert(file.open);
     file.stall_ns = stall_ns;
+}
+
+/// Under `ppm` odds, each write to the file from now on moves a uniform
+/// share of what it asked, at least a byte: the file is a pipe, as a log
+/// sink on stdout is, or a device that takes what it can. A regular file
+/// rarely does this, so it is the test's to ask for; zero ends it.
+pub fn shortWrites(simulator: *Simulator, handle: types.File, ppm: u32) void {
+    assert(ppm <= 1_000_000);
+    const file = &simulator.files[@intCast(@backingInt(handle))];
+    assert(file.open);
+    file.short_ppm = ppm;
 }
 
 /// The next write to the file fails with `code` (`.io` for EIO, `.no_space`

@@ -216,7 +216,8 @@ the caller's mapping of zev's error classes; none draws from the PRNG, so
 aiming one moves no other fate. `stallWrites` makes a file a slow disk:
 each write's bytes land when it is performed and its completion comes a
 set time later, writes stalling side by side, a cancel too late to stop
-one finding nothing.
+one finding nothing; `shortWrites` makes it a pipe, each write liable to
+move only part of what it asked.
 
 Everything above completes, which is faithful to io_uring and blind to the
 class of bug a caller's watchdog and drain backstop exist for: an op the

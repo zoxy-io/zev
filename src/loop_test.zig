@@ -1082,3 +1082,27 @@ test "loop: a dial over IPv6 comes from ::1, and one over IPv4 from 127.0.0.1" {
         try testing.expect(peer.eql(&expected));
     }
 }
+
+test "loop: a short-writing file takes part of each write, at least a byte, and all of it in the end" {
+    var loop: Io = undefined;
+    try loop.init(testing.allocator, options(11, Simulator.Faults.none));
+    defer loop.deinit(testing.allocator);
+    const file = try loop.backend.fileCreate();
+    loop.backend.shortWrites(file, 1_000_000);
+    var writer: Datagrams = .{};
+    const line = "a line of the log\n";
+    var written: usize = 0;
+    var writes: u32 = 0;
+    while (written < line.len) : (writes += 1) {
+        assert(writes < line.len);
+        loop.write(Datagrams, .write, &writer, file, line[written..], Datagrams.onWrite);
+        try loop.run();
+        const moved = try writer.written.?.value;
+        try testing.expect(moved >= 1);
+        // Short whenever more than a byte was asked for.
+        if (line.len - written > 1) try testing.expect(moved < line.len - written);
+        written += moved;
+    }
+    try testing.expect(writes >= 2);
+    try testing.expectEqualStrings(line, loop.backend.fileBytes(file));
+}
