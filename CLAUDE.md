@@ -19,11 +19,14 @@ simulator, and kqueue (macOS development only). Read before writing code:
 ## Status
 
 The library, its three backends and every gate below exist and pass;
-io_uring is exercised against a real kernel through `-Dlinux-docker`
-(aarch64). zoxy's adapter onto zev — the report's first adoption step —
-is `src/io/ZevIo.zig` on zoxy's `zev-adapter` branch, selected by
-`-Dio-backend=zev`; zoxy's contract scenarios and its live gate pass on it
-over kqueue and over io_uring. Not yet done:
+io_uring is exercised against a real kernel on both architectures:
+aarch64 through `-Dlinux-docker`, and x86_64 natively (Linux 7.2.15,
+Intel Core Ultra 7 258V), where `zig build ci`, 4,096 simulator seeds and
+every bench scenario pass and the size guards hold. zoxy's adapter onto
+zev — the report's first adoption step — is `src/io/ZevIo.zig` on zoxy's
+`zev-adapter` branch, selected by `-Dio-backend=zev`; zoxy's contract
+scenarios and its live gate (`smoke` and `smoke-release`) pass on it over
+kqueue, and over io_uring on both architectures. Not yet done:
 
 - the A/B the adapter exists for, on the Linux bench host. A first run of
   zoxy's benchmark (`bench/run.zig`, ReleaseSafe, interleaved libxev /
@@ -36,8 +39,6 @@ over kqueue and over io_uring. Not yet done:
 - making zoxy-io/zev public: zoxy's `zev-adapter` branch pins zev by
   content hash at 3102a73, and a machine without access to the private
   repository cannot fetch it (only `-Dio-backend=zev` builds ask);
-- io_uring on x86_64 against a real kernel: the x86_64 build compiles and
-  its simulator tests pass under emulation, which has no io_uring;
 - the first A/B measurements the performance review asked for: several
   accepts armed per listener (or multishot accept), `RECVSEND_POLL_FIRST`
   on buffer-select receives, the timer heap's layout, and cancels with
