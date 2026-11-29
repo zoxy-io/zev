@@ -219,6 +219,10 @@ const Stream = struct {
     /// for good, so a close under one is the caller's bug, which the close
     /// check catches; only `abandon` lets them go.
     stranded: u8 = 0,
+    /// Made by a dial or an accept whose decided completion a strand took:
+    /// open, as the kernel's file is once installed, and its owner will
+    /// never learn it. `abandonQueuedSockets` lets it go at teardown.
+    orphaned: bool = false,
 };
 
 const ListenerEntry = struct {
@@ -1457,12 +1461,22 @@ pub fn closeListener(simulator: *Simulator, handle: types.Listener) void {
     const listener = &simulator.listeners[listenerIndex(handle)];
     assert(listener.open);
     assert(listener.accept_op == null);
-    // Connections never accepted are reset, as a kernel resets them.
+    _ = simulator.resetBacklog(listener);
+    listener.* = .{};
+}
+
+/// Reset the connections never accepted, as a kernel resets them when
+/// their listener closes. Returns how many.
+fn resetBacklog(simulator: *Simulator, listener: *ListenerEntry) u8 {
+    assert(listener.open);
+    assert(listener.backlog_len <= listener.backlog_max);
+    const reset = listener.backlog_len;
     for (listener.backlog[0..listener.backlog_len]) |server| {
         simulator.resetConnection(server);
         simulator.freeStream(server);
     }
-    listener.* = .{};
+    listener.backlog_len = 0;
+    return reset;
 }
 
 pub fn udpBind(simulator: *Simulator, address: *const types.IpAddress) types.ListenError!types.UdpSocket {
@@ -1939,12 +1953,16 @@ pub fn abandon(simulator: *Simulator, socket: types.Socket) u32 {
     return stranded;
 }
 
-/// Abandon every dial or accept whose completion is queued with its
-/// socket, the harness's teardown when the loop stopped before delivering
-/// them: a dial's socket exists from its submit (the kernel's is the
+/// Abandon every socket still owed when the loop stopped, the harness's
+/// teardown. A dial's socket exists from its submit (the kernel's is the
 /// caller's before it dials), and an accepted one from the accept, so one
-/// its owner never heard of is still open. Each completion is stranded and
-/// its socket abandoned. Returns how many.
+/// its owner never heard of is still open: a dial or accept whose
+/// completion is queued with its socket (the completion is stranded and
+/// the socket abandoned), and one whose completion a strand already took.
+/// A connection still waiting in an open listener's backlog is owed an
+/// accept nobody will make, and is reset as a closing listener resets it.
+/// Teardown only: a reset finishes whatever its dialer still has armed, so
+/// the loop must not tick again. Returns how many.
 pub fn abandonQueuedSockets(simulator: *Simulator) u32 {
     assert(simulator.events.count <= simulator.event_pool.len);
     var abandoned: u32 = 0;
@@ -1973,6 +1991,16 @@ pub fn abandonQueuedSockets(simulator: *Simulator) u32 {
         position = 0;
     }
     assert(abandoned <= simulator.event_pool.len);
+    for (simulator.streams, 0..) |*stream, index| {
+        if (!stream.open or !stream.orphaned) continue;
+        // Its owner never learned the socket either, so it armed nothing.
+        assert(simulator.abandon(@fromBackingInt(@as(i32, @intCast(index)))) == 0);
+        abandoned += 1;
+    }
+    for (simulator.listeners) |*listener| {
+        if (listener.open) abandoned += simulator.resetBacklog(listener);
+    }
+    assert(simulator.openSockets() <= simulator.streams.len);
     return abandoned;
 }
 
@@ -2049,6 +2077,7 @@ fn strandQueued(simulator: *Simulator, kind: StrandKind) u32 {
         if (event.op) |state| {
             state.status = .stranded;
             simulator.markStranded(state);
+            simulator.orphanOpened(state, event.result);
         }
         simulator.freeEvent(event);
         stranded += 1;
@@ -2142,6 +2171,18 @@ fn countArmed(simulator: *Simulator, state: *OpState) void {
         .send_to => |args| simulator.udp[udpIndex(args.socket)].armed += 1,
         else => {},
     }
+}
+
+/// A dial or accept a strand took with its completion decided: the socket
+/// it made stays open, and only teardown lets it go (`Stream.orphaned`).
+fn orphanOpened(simulator: *Simulator, state: *const OpState, result: i32) void {
+    assert(state.status == .stranded);
+    const opens = state.operation == .connect or state.operation == .accept;
+    if (!opens or result < 0) return;
+    const stream = &simulator.streams[streamIndex(@fromBackingInt(result))];
+    assert(stream.open);
+    assert(!stream.orphaned);
+    stream.orphaned = true;
 }
 
 /// A dial that waits on nothing: on the hung list, where a cancel or a

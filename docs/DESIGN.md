@@ -235,9 +235,14 @@ does for an op it lost. It still counts against its socket, as the
 kernel's would still hold the file: closing the socket under it is the
 caller's bug, the slot a backstop must not release under a live op, and
 the close check catches it. A harness tidying its own peers at teardown
-lets theirs go with `abandon`, and the dials or accepts still owed when
-its loop stopped with `abandonQueuedSockets`. A run left with only stranded ops reports `Deadlock` once no timer
-is armed: until then the caller's watchdog can still fire. Timers are the
+lets theirs go with `abandon`, and with `abandonQueuedSockets` every
+socket still owed when its loop stopped: a dial's or an accept's whose
+completion is queued, or was taken by a strand once decided (its socket
+stays open, as the kernel's file would once installed, and no owner will
+learn it), and a connection still waiting in an open listener's backlog,
+reset as a closing listener resets it. A run left with only stranded ops
+reports `Deadlock` once no timer is armed: until then the caller's
+watchdog can still fire. Timers are the
 generic layer's and never reach the backend, so a strand cannot take one.
 `zig build sim` strands one kind on one seed in eight and checks that each
 owner left holding a stranded op reached its own backstop.

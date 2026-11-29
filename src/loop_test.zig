@@ -1239,3 +1239,47 @@ test "loop: a dial or an accept whose completion is still queued is abandoned wi
     try testing.expectError(error.Refused, refused.connected.?.value);
     try testing.expect(aimed.connected == null and aimed.accepted == null);
 }
+
+test "loop: a socket a strand took with its dial or accept is abandoned at teardown" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var faults = Simulator.Faults.none;
+    faults.delay_ns_max = 5 * std.time.ns_per_ms;
+    var loop: Io = undefined;
+    const listener = try initStranding(&loop, &arena, faults);
+    const address: types.Address = .{ .ip = loop.listenerAddress(listener) };
+    var aimed: Aimed = .{};
+    loop.connect(Aimed, .dial, &aimed, &address, Aimed.onConnect);
+    loop.accept(Aimed, .accept, &aimed, listener, Aimed.onAccept);
+    try loop.tick(.nowait);
+    // Both completions are decided, each with its socket, and a strand
+    // takes them: the sockets stay open, and neither owner will learn one.
+    try testing.expectEqual(@as(u32, 1), loop.backend.strandPending(.connect));
+    try testing.expectEqual(@as(u32, 1), loop.backend.strandPending(.accept));
+    try testing.expectEqual(@as(u32, 2), loop.backend.openSockets());
+    try testing.expectEqual(@as(u32, 2), loop.backend.abandonQueuedSockets());
+    try testing.expectEqual(@as(u32, 0), loop.backend.openSockets());
+    try testing.expectEqual(@as(u32, 0), loop.backend.abandonQueuedSockets());
+    try testing.expect(aimed.connected == null and aimed.accepted == null);
+}
+
+test "loop: a connection still waiting in a listener's backlog is abandoned at teardown" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var loop: Io = undefined;
+    const listener = try initStranding(&loop, &arena, Simulator.Faults.none);
+    const address: types.Address = .{ .ip = loop.listenerAddress(listener) };
+    var aimed: Aimed = .{};
+    try aimed.connectPair(&loop, &address, null);
+    loop.closeSocket(try aimed.connected.?.value);
+    // Its dialer is gone, and its other end waits on an accept nobody makes.
+    try testing.expectEqual(@as(u32, 1), loop.backend.openSockets());
+    try testing.expectEqual(@as(u32, 1), loop.backend.abandonQueuedSockets());
+    try testing.expectEqual(@as(u32, 0), loop.backend.openSockets());
+    // The listener is still open, its backlog empty: the next pair is its own.
+    try aimed.connectPair(&loop, &address, listener);
+    loop.closeSocket(try aimed.connected.?.value);
+    loop.closeSocket(try aimed.accepted.?.value);
+    try testing.expectEqual(@as(u32, 0), loop.backend.openSockets());
+    loop.closeListener(listener);
+}
