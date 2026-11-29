@@ -1183,3 +1183,31 @@ test "loop: abandoning a socket strands what is armed on it, queued or waiting, 
     loop.closeSocket(client);
     loop.closeSocket(dialler);
 }
+
+test "loop: a dial or an accept whose completion is still queued is abandoned with its socket" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var faults = Simulator.Faults.none;
+    faults.delay_ns_max = 5 * std.time.ns_per_ms;
+    var loop: Io = undefined;
+    const listener = try initStranding(&loop, &arena, faults);
+    const address: types.Address = .{ .ip = loop.listenerAddress(listener) };
+    var aimed: Aimed = .{};
+    loop.connect(Aimed, .dial, &aimed, &address, Aimed.onConnect);
+    loop.accept(Aimed, .accept, &aimed, listener, Aimed.onAccept);
+    try loop.tick(.nowait);
+    // Dialled and accepted: both sockets are open, neither owner told yet.
+    try testing.expectEqual(@as(u32, 2), loop.backend.openSockets());
+    try testing.expect(aimed.connected == null and aimed.accepted == null);
+    try testing.expectEqual(@as(u32, 2), loop.backend.abandonQueuedSockets());
+    try testing.expectEqual(@as(u32, 0), loop.backend.openSockets());
+    // A refused dial owns no socket, and is left to deliver.
+    loop.closeListener(listener);
+    var refused: Aimed = .{};
+    loop.connect(Aimed, .dial, &refused, &address, Aimed.onConnect);
+    try loop.tick(.nowait);
+    try testing.expectEqual(@as(u32, 0), loop.backend.abandonQueuedSockets());
+    try testing.expectError(error.Deadlock, loop.run());
+    try testing.expectError(error.Refused, refused.connected.?.value);
+    try testing.expect(aimed.connected == null and aimed.accepted == null);
+}

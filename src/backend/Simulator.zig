@@ -1923,6 +1923,43 @@ pub fn abandon(simulator: *Simulator, socket: types.Socket) u32 {
     return stranded;
 }
 
+/// Abandon every dial or accept whose completion is queued with its
+/// socket, the harness's teardown when the loop stopped before delivering
+/// them: a dial's socket exists from its submit (the kernel's is the
+/// caller's before it dials), and an accepted one from the accept, so one
+/// its owner never heard of is still open. Each completion is stranded and
+/// its socket abandoned. Returns how many.
+pub fn abandonQueuedSockets(simulator: *Simulator) u32 {
+    assert(simulator.events.count <= simulator.event_pool.len);
+    var abandoned: u32 = 0;
+    var position: u32 = 0;
+    // As `strandQueued`: each removal re-sifts, so the scan starts again.
+    while (position < simulator.events.count) {
+        const event = simulator.events.nodes[position];
+        const state = event.op orelse {
+            position += 1;
+            continue;
+        };
+        const opens = state.operation == .connect or state.operation == .accept;
+        if (!opens or event.result < 0) {
+            position += 1;
+            continue;
+        }
+        const socket: types.Socket = @fromBackingInt(event.result);
+        simulator.events.remove(event);
+        simulator.release(state);
+        state.status = .stranded;
+        simulator.freeEvent(event);
+        // Its owner never learned the socket, so it armed nothing on it.
+        assert(simulator.abandon(socket) == 0);
+        assert(simulator.events.count < simulator.event_pool.len);
+        abandoned += 1;
+        position = 0;
+    }
+    assert(abandoned <= simulator.event_pool.len);
+    return abandoned;
+}
+
 /// Strand the queued completions of ops on stream `index`.
 fn strandQueuedOn(simulator: *Simulator, index: u16) u32 {
     assert(index < simulator.streams.len);
