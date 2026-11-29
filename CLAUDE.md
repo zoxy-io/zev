@@ -34,9 +34,14 @@ io_uring, and over kqueue on macOS. The A/B it rests on (#2) found no
 zoxy band where zev regresses — it rules out a large regression, not a
 small one — and zoxy on zev refuses kernels older than 6.1, as zev does.
 
-Next is zoxy's simulator: zoxy-io/zoxy#509 retires its own `SimIo` by
-running the simulation on zev's, which first grows what zoxy's harness
-uses (#10–#14).
+zoxy's simulation runs on zev's simulator: zoxy-io/zoxy#509 (branch
+`sim-on-zev`) retired its own `SimIo`, so its tests and its 4,096-seed
+sweep exercise the production adapter, and the move found two zoxy bugs
+SimIo's schedule hid. zev grew what that needed: datagram faults (#10),
+aimed faults and kernel pressure (#11), strands and the teardown hooks
+(#12), file write stalls and faults (#14), and #13 decided, on that
+sweep's measurement, against a batch shuffle and a partial-transfer
+bias.
 
 The performance review's first A/B measurements are done (#5–#8): several
 accepts armed per listener or multishot accept, `RECVSEND_POLL_FIRST` on
