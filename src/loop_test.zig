@@ -729,6 +729,8 @@ test "loop: an aimed transfer fault fails that socket's next op at once, and the
     const server = try aimed.accepted.?.value;
     defer loop.closeSocket(server);
 
+    try testing.expectEqual(server, loop.backend.peerSocket(client).?);
+    try testing.expectEqual(client, loop.backend.peerSocket(server).?);
     // No data is coming, and the receive fails anyway: it was armed.
     loop.backend.failNextTransfer(server, .no_buffers);
     loop.recv(Aimed, .recv, &aimed, server, &aimed.buffer, Aimed.onRecv);
@@ -763,6 +765,8 @@ test "loop: an aimed transfer fault never consumed goes with its socket" {
     const slot: usize = @intCast(@backingInt(server));
     loop.backend.failNextTransfer(server, .out_of_memory);
     loop.closeSocket(server);
+    // Its peer is gone: the client's other end names nothing now.
+    try testing.expect(loop.backend.peerSocket(try aimed.connected.?.value) == null);
     loop.closeSocket(try aimed.connected.?.value);
     try testing.expect(loop.backend.streams[slot].fault == null);
     // The slot's next tenant transfers cleanly.

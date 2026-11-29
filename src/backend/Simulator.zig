@@ -1652,6 +1652,18 @@ pub fn openSockets(simulator: *const Simulator) u32 {
     return count;
 }
 
+/// The socket at the other end of a stream connection, while there is one:
+/// how a test reaches the side of a connection it did not open, to aim a
+/// fault at it (`failNextTransfer`).
+pub fn peerSocket(simulator: *const Simulator, socket: types.Socket) ?types.Socket {
+    assert(streamIndex(socket) < simulator.streams.len);
+    const stream = &simulator.streams[streamIndex(socket)];
+    assert(stream.open);
+    if (stream.peer == index_none) return null;
+    assert(simulator.streams[stream.peer].open);
+    return @fromBackingInt(@as(i32, stream.peer));
+}
+
 /// Open datagram sockets, the same check for those.
 pub fn openUdpSockets(simulator: *const Simulator) u32 {
     assert(simulator.udp.len == simulator.options.udp_sockets_max);
