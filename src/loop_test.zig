@@ -9,6 +9,7 @@ const root = @import("root.zig");
 const Simulator = @import("backend/Simulator.zig");
 const types = @import("types.zig");
 
+const assert = std.debug.assert;
 const testing = std.testing;
 
 const Io = Loop(Simulator);
@@ -322,4 +323,260 @@ test "loop: a refused segmented send is Unsupported, and a full file an error" {
     loop.write(Datagrams, .write, &datagrams, file, "more", Datagrams.onWrite);
     try loop.run();
     try testing.expectError(error.Unexpected, datagrams.written.?.value);
+}
+
+/// Two receives on one datagram socket, and what each delivered.
+const Receiver = struct {
+    owner: Io.Owner = .{},
+    first: Io.DatagramOp = .{},
+    second: Io.DatagramOp = .{},
+    buffers: [2][16]u8 = undefined,
+    got: [2]?types.RecvFrom = .{ null, null },
+
+    fn arm(receiver: *Receiver, loop: *Io, socket: types.UdpSocket, count: u8) void {
+        assert(count >= 1 and count <= 2);
+        loop.recvFrom(Receiver, .first, receiver, socket, &receiver.buffers[0], onFirst);
+        if (count == 2) loop.recvFrom(Receiver, .second, receiver, socket, &receiver.buffers[1], onSecond);
+    }
+
+    fn onFirst(receiver: *Receiver, outcome: types.RecvFrom) void {
+        assert(receiver.got[0] == null);
+        receiver.got[0] = outcome;
+    }
+
+    fn onSecond(receiver: *Receiver, outcome: types.RecvFrom) void {
+        assert(receiver.got[1] == null);
+        receiver.got[1] = outcome;
+    }
+
+    fn bytes(receiver: *const Receiver, index: u8) ![]const u8 {
+        const datagram = try receiver.got[index].?.value;
+        return receiver.buffers[index][0..datagram.len];
+    }
+};
+
+/// One send from a fresh socket to another under `faults`, received by
+/// `receives` receives.
+fn sendOne(faults: Simulator.Faults, receives: u8, receiver: *Receiver, payload: []const u8) !void {
+    var loop: Io = undefined;
+    try loop.init(testing.allocator, options(6, faults));
+    defer loop.deinit(testing.allocator);
+    const listening = try loop.udpBind(&loopback.ip);
+    defer loop.closeUdp(listening);
+    const sending = try loop.udpBind(&loopback.ip);
+    defer loop.closeUdp(sending);
+    receiver.arm(&loop, listening, receives);
+    var datagrams: Datagrams = .{};
+    const to = loop.udpAddress(listening);
+    loop.sendTo(Datagrams, .transmit, &datagrams, sending, payload, 0, &to, Datagrams.onTransmit);
+    try loop.run();
+    try testing.expectEqual(@as(u32, @intCast(payload.len)), try datagrams.sent.?.value);
+}
+
+test "loop: the simulator delivers a duplicated datagram to two receives" {
+    var faults = Simulator.Faults.none;
+    faults.duplicate_ppm = 1_000_000;
+    var receiver: Receiver = .{};
+    try sendOne(faults, 2, &receiver, "twice");
+    try testing.expectEqualStrings("twice", try receiver.bytes(0));
+    try testing.expectEqualStrings("twice", try receiver.bytes(1));
+}
+
+test "loop: the simulator delivers a corrupt datagram with exactly one octet changed" {
+    var faults = Simulator.Faults.none;
+    faults.corrupt_ppm = 1_000_000;
+    var receiver: Receiver = .{};
+    const sent = "not quite this";
+    try sendOne(faults, 1, &receiver, sent);
+    const received = try receiver.bytes(0);
+    try testing.expectEqual(sent.len, received.len);
+    var differing: u32 = 0;
+    for (sent, received) |a, b| differing += @intFromBool(a != b);
+    try testing.expectEqual(@as(u32, 1), differing);
+}
+
+test "loop: a NAT-rebound sender arrives from a new port, and a reply to it still arrives" {
+    var faults = Simulator.Faults.none;
+    faults.rebind_ppm = 1_000_000;
+    var loop: Io = undefined;
+    try loop.init(testing.allocator, options(6, faults));
+    defer loop.deinit(testing.allocator);
+    const server = try loop.udpBind(&loopback.ip);
+    defer loop.closeUdp(server);
+    const client = try loop.udpBind(&loopback.ip);
+    defer loop.closeUdp(client);
+    var at_server: Receiver = .{};
+    var at_client: Receiver = .{};
+    at_server.arm(&loop, server, 1);
+    at_client.arm(&loop, client, 1);
+    var datagrams: Datagrams = .{};
+    const server_address = loop.udpAddress(server);
+    loop.sendTo(Datagrams, .transmit, &datagrams, client, "hello", 0, &server_address, Datagrams.onTransmit);
+    var ticks: u32 = 0;
+    while (at_server.got[0] == null) : (ticks += 1) {
+        assert(ticks < 64);
+        try loop.tick(.wait);
+    }
+    const seen = (try at_server.got[0].?.value).peer;
+    try testing.expect(seen.getPort() != loop.udpAddress(client).getPort());
+    loop.sendTo(Datagrams, .transmit, &datagrams, server, "reply", 0, &seen, Datagrams.onTransmit);
+    try loop.run();
+    try testing.expectEqualStrings("reply", try at_client.bytes(0));
+
+    // The rebind is for good: with no further one, the next datagram still
+    // arrives from the rebound port.
+    loop.backend.options.faults.rebind_ppm = 0;
+    at_server = .{};
+    at_server.arm(&loop, server, 1);
+    loop.sendTo(Datagrams, .transmit, &datagrams, client, "again", 0, &server_address, Datagrams.onTransmit);
+    try loop.run();
+    try testing.expectEqual(seen.getPort(), (try at_server.got[0].?.value).peer.getPort());
+}
+
+test "loop: a rebind after the ephemeral counter wraps skips every port a socket holds" {
+    var faults = Simulator.Faults.none;
+    faults.rebind_ppm = 1_000_000;
+    var loop: Io = undefined;
+    try loop.init(testing.allocator, options(6, faults));
+    defer loop.deinit(testing.allocator);
+    const server = try loop.udpBind(&loopback.ip);
+    defer loop.closeUdp(server);
+    const client = try loop.udpBind(&loopback.ip);
+    defer loop.closeUdp(client);
+    const held = [2]u16{ loop.udpAddress(server).getPort(), loop.udpAddress(client).getPort() };
+    // As if the counter had come round: its next two ports are both taken.
+    loop.backend.port_next = @min(held[0], held[1]);
+    var at_server: Receiver = .{};
+    at_server.arm(&loop, server, 1);
+    var datagrams: Datagrams = .{};
+    const server_address = loop.udpAddress(server);
+    loop.sendTo(Datagrams, .transmit, &datagrams, client, "wrapped", 0, &server_address, Datagrams.onTransmit);
+    try loop.run();
+    const rebound = (try at_server.got[0].?.value).peer.getPort();
+    try testing.expect(rebound != held[0]);
+    try testing.expect(rebound != held[1]);
+}
+
+test "loop: with no faults the simulator draws nothing for datagrams" {
+    var loop: Io = undefined;
+    try loop.init(testing.allocator, options(6, Simulator.Faults.none));
+    defer loop.deinit(testing.allocator);
+    const listening = try loop.udpBind(&loopback.ip);
+    defer loop.closeUdp(listening);
+    const sending = try loop.udpBind(&loopback.ip);
+    defer loop.closeUdp(sending);
+    const before = loop.backend.prng.state;
+    var receiver: Receiver = .{};
+    receiver.arm(&loop, listening, 1);
+    var datagrams: Datagrams = .{};
+    const to = loop.udpAddress(listening);
+    loop.sendTo(Datagrams, .transmit, &datagrams, sending, "plain", 0, &to, Datagrams.onTransmit);
+    try loop.run();
+    try testing.expectEqualStrings("plain", try receiver.bytes(0));
+    try testing.expectEqualSlices(u64, &before, &loop.backend.prng.state);
+}
+
+/// One receive at a time, re-armed until `order` is full: the first octet
+/// of each datagram, in the order they arrived.
+const Collector = struct {
+    owner: Io.Owner = .{},
+    receive: Io.DatagramOp = .{},
+    loop: *Io,
+    socket: types.UdpSocket,
+    buffer: [8]u8 = undefined,
+    order: [4]u8 = undefined,
+    count: u8 = 0,
+
+    fn arm(collector: *Collector) void {
+        assert(collector.count < collector.order.len);
+        collector.loop.recvFrom(Collector, .receive, collector, collector.socket, &collector.buffer, onReceive);
+    }
+
+    fn onReceive(collector: *Collector, outcome: types.RecvFrom) void {
+        const datagram = outcome.value catch unreachable;
+        assert(datagram.len == 1);
+        collector.order[collector.count] = collector.buffer[0];
+        collector.count += 1;
+        if (collector.count < collector.order.len) collector.arm();
+    }
+};
+
+/// Four one-octet datagrams, '0' to '3', sent in order under `faults`, and
+/// the order they arrived in.
+fn arrivalOrder(seed: u64, faults: Simulator.Faults) ![4]u8 {
+    var loop: Io = undefined;
+    try loop.init(testing.allocator, options(seed, faults));
+    defer loop.deinit(testing.allocator);
+    const listening = try loop.udpBind(&loopback.ip);
+    defer loop.closeUdp(listening);
+    const sending = try loop.udpBind(&loopback.ip);
+    defer loop.closeUdp(sending);
+    var collector: Collector = .{ .loop = &loop, .socket = listening };
+    collector.arm();
+    var senders: [4]Datagrams = @splat(.{});
+    const to = loop.udpAddress(listening);
+    // The bytes outlive the sends: a send reads them when it is submitted.
+    const payloads = "0123";
+    for (&senders, 0..) |*sender, index| {
+        loop.sendTo(Datagrams, .transmit, sender, sending, payloads[index..][0..1], 0, &to, Datagrams.onTransmit);
+    }
+    try loop.run();
+    try testing.expectEqual(@as(u8, 4), collector.count);
+    return collector.order;
+}
+
+test "loop: a datagram network delay reorders datagrams, and none is lost or doubled" {
+    var faults = Simulator.Faults.none;
+    try testing.expectEqualStrings("0123", &try arrivalOrder(0, faults));
+    faults.datagram_delay_ns_max = 5 * std.time.ns_per_ms;
+    var reordered: u32 = 0;
+    for (0..16) |seed| {
+        var order = try arrivalOrder(seed, faults);
+        // A seed is its schedule: the same one arrives in the same order.
+        try testing.expectEqualStrings(&order, &try arrivalOrder(seed, faults));
+        if (!std.mem.eql(u8, &order, "0123")) reordered += 1;
+        std.mem.sort(u8, &order, {}, std.sort.asc(u8));
+        try testing.expectEqualStrings("0123", &order);
+    }
+    try testing.expect(reordered >= 1);
+}
+
+test "loop: a datagram in flight lands on the socket holding its address when it arrives, if any" {
+    var faults = Simulator.Faults.none;
+    faults.datagram_delay_ns_max = 5 * std.time.ns_per_ms;
+    var loop: Io = undefined;
+    try loop.init(testing.allocator, options(3, faults));
+    defer loop.deinit(testing.allocator);
+    const sending = try loop.udpBind(&loopback.ip);
+    defer loop.closeUdp(sending);
+    var datagrams: Datagrams = .{};
+
+    // The socket it was sent to is gone, and another holds its address.
+    const first = try loop.udpBind(&loopback.ip);
+    const to = loop.udpAddress(first);
+    loop.sendTo(Datagrams, .transmit, &datagrams, sending, "moved", 0, &to, Datagrams.onTransmit);
+    try loop.run();
+    try testing.expectEqual(@as(u32, 1), loop.backend.flights.count);
+    loop.closeUdp(first);
+    const second = try loop.udpBind(&to);
+    defer loop.closeUdp(second);
+    var receiver: Receiver = .{};
+    receiver.arm(&loop, second, 1);
+    try loop.run();
+    try testing.expectEqualStrings("moved", try receiver.bytes(0));
+
+    // No socket holds its address: it is lost, and then nothing can happen.
+    const third = try loop.udpBind(&loopback.ip);
+    const gone = loop.udpAddress(third);
+    loop.sendTo(Datagrams, .transmit, &datagrams, sending, "lost", 0, &gone, Datagrams.onTransmit);
+    try loop.run();
+    try testing.expectEqual(@as(u32, 1), loop.backend.flights.count);
+    loop.closeUdp(third);
+    receiver = .{};
+    receiver.arm(&loop, second, 1);
+    try testing.expectError(error.Deadlock, loop.run());
+    try testing.expectEqual(@as(u32, 0), loop.backend.flights.count);
+    loop.cancel(Receiver, .first, &receiver);
+    try loop.run();
+    try testing.expectError(error.Canceled, receiver.got[0].?.value);
 }

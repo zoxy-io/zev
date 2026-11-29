@@ -103,9 +103,15 @@ fn faultsFor(draw: *Simulator.Prng) Simulator.Faults {
         .refuse_ppm = @intCast(draw.below(50_000)),
         .black_hole_ppm = @intCast(draw.below(50_000)),
         .drop_ppm = 0,
+        .datagram_delay_ns_max = 0,
         .fd_limit_ppm = @intCast(draw.below(100_000)),
         .unreachable_ppm = @intCast(draw.below(30_000)),
         .gso_refused_ppm = 0,
+        // The workload is streams alone: no datagram ever crosses it, so the
+        // datagram knobs are inert here until it grows one.
+        .duplicate_ppm = 0,
+        .corrupt_ppm = 0,
+        .rebind_ppm = 0,
     };
 }
 

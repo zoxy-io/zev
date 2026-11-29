@@ -61,12 +61,23 @@ pub const Faults = struct {
     black_hole_ppm: u32,
     /// A datagram is lost.
     drop_ppm: u32,
+    /// Every datagram is in flight for a uniform draw from [0, this] before
+    /// it reaches its socket, so datagrams can arrive out of order. While
+    /// in flight it is the network's: the socket it is for may close.
+    datagram_delay_ns_max: u64,
     /// An accept finds the fd table full (EMFILE); the connection waits.
     fd_limit_ppm: u32,
     /// A dial finds no route (EHOSTUNREACH).
     unreachable_ppm: u32,
     /// A segmented datagram send is refused by the device (EIO).
     gso_refused_ppm: u32,
+    /// A datagram arrives twice, each copy its own receive.
+    duplicate_ppm: u32,
+    /// A datagram arrives with one octet changed.
+    corrupt_ppm: u32,
+    /// A send is NAT-rebound: from it on, its socket's datagrams carry a
+    /// new source port, for good, and replies to that port still arrive.
+    rebind_ppm: u32,
 
     /// No faults and no delay: the order a cost scenario counts in.
     pub const none: Faults = .{
@@ -77,9 +88,13 @@ pub const Faults = struct {
         .refuse_ppm = 0,
         .black_hole_ppm = 0,
         .drop_ppm = 0,
+        .datagram_delay_ns_max = 0,
         .fd_limit_ppm = 0,
         .unreachable_ppm = 0,
         .gso_refused_ppm = 0,
+        .duplicate_ppm = 0,
+        .corrupt_ppm = 0,
+        .rebind_ppm = 0,
     };
 };
 
@@ -143,6 +158,21 @@ const Event = struct {
     next_free: u32 = 0,
 };
 
+/// A datagram in flight: on the network, due at `key_ns`, ties in the
+/// order they were sent.
+const Flight = struct {
+    key_ns: u64 = 0,
+    sequence: u64 = 0,
+    heap_index: u32 = heap_module.index_none,
+    from: types.IpAddress = unspecified,
+    to: types.IpAddress = unspecified,
+    /// This flight's own slot of the network's slab, fixed at init.
+    bytes: []u8 = &.{},
+    len: u16 = 0,
+    corruption: ?Corruption = null,
+    next_free: u32 = 0,
+};
+
 const Stream = struct {
     open: bool = false,
     peer: u16 = index_none,
@@ -178,6 +208,11 @@ const ListenerEntry = struct {
 const UdpEntry = struct {
     open: bool = false,
     address: types.IpAddress = unspecified,
+    /// The address peers see: the bound one until a NAT rebind moves its
+    /// port. Datagrams to either reach this socket — kinder than a NAT,
+    /// which loses the old mapping, but a simulated peer knows only the
+    /// bound address (`udpAddress`), so it must stay reachable.
+    external: types.IpAddress = unspecified,
     slab: []u8 = &.{},
     lengths: []u16 = &.{},
     senders: []types.IpAddress = &.{},
@@ -223,6 +258,14 @@ event_free: u32,
 event_sequence: u64,
 deferred_head: ?*OpState,
 deferred_tail: ?*OpState,
+/// The network's datagrams in flight (`datagram_delay_ns_max`): as many as
+/// every socket's receive queue holds together. One sent when all are in
+/// flight is lost, as on a congested network.
+flights: heap_module.Heap(Flight),
+flight_pool: []Flight,
+flight_slots: []*Flight,
+flight_free: u32,
+flight_sequence: u64,
 /// Unix socket paths whose file still exists: bound by a listener, open or
 /// closed, and not yet removed by the caller (`testUnlink`).
 /// Copies, so the caller's bytes need not outlive the call. Sized four
@@ -249,6 +292,8 @@ pub fn init(simulator: *Simulator, allocator: std.mem.Allocator, config: contrac
     const options = config.backend;
     assert(options.sockets_max >= 2);
     assert(options.socket_buffer_bytes >= 1);
+    // A datagram held longer than this is a lost one: model it as a drop.
+    assert(options.faults.datagram_delay_ns_max <= std.time.ns_per_hour);
     const entries = config.completion_entries;
     simulator.* = .{
         .options = options,
@@ -261,6 +306,11 @@ pub fn init(simulator: *Simulator, allocator: std.mem.Allocator, config: contrac
         .event_sequence = 0,
         .deferred_head = null,
         .deferred_tail = null,
+        .flights = undefined,
+        .flight_pool = &.{},
+        .flight_slots = &.{},
+        .flight_free = 0,
+        .flight_sequence = 0,
         .unix_paths = &.{},
         .unix_path_lens = &.{},
         .unix_paths_len = 0,
@@ -292,9 +342,18 @@ fn initTables(simulator: *Simulator, allocator: std.mem.Allocator, config: contr
     const udp_bytes = @as(usize, options.udp_sockets_max) * options.datagrams_max * options.datagram_bytes_max;
     const file_bytes = @as(usize, options.files_max) * options.file_bytes_max;
     const group_bytes = @as(usize, config.buffer_count) * config.buffer_bytes;
-    simulator.memory = try allocator.alloc(u8, stream_bytes + udp_bytes + file_bytes + group_bytes);
+    // The network holds as many datagrams as the receive queues: `udp_bytes` again.
+    simulator.memory = try allocator.alloc(u8, stream_bytes + 2 * udp_bytes + file_bytes + group_bytes);
     errdefer allocator.free(simulator.memory);
     var rest = simulator.memory;
+
+    const flights_max = @as(usize, options.udp_sockets_max) * options.datagrams_max;
+    simulator.flight_pool = try allocator.alloc(Flight, flights_max);
+    simulator.flight_slots = try allocator.alloc(*Flight, flights_max);
+    simulator.flights = heap_module.Heap(Flight).init(simulator.flight_slots);
+    for (simulator.flight_pool, 0..) |*flight, index| {
+        flight.* = .{ .bytes = take(&rest, options.datagram_bytes_max), .next_free = @intCast(index + 1) };
+    }
 
     simulator.streams = try allocator.alloc(Stream, options.sockets_max);
     for (simulator.streams) |*stream| {
@@ -345,6 +404,8 @@ pub fn deinit(simulator: *Simulator, allocator: std.mem.Allocator) void {
     allocator.free(simulator.unix_paths);
     allocator.free(simulator.listeners);
     allocator.free(simulator.streams);
+    allocator.free(simulator.flight_slots);
+    allocator.free(simulator.flight_pool);
     allocator.free(simulator.memory);
     allocator.free(simulator.event_slots);
     allocator.free(simulator.event_pool);
@@ -467,17 +528,29 @@ pub fn reap(simulator: *Simulator, completions: []types.Completion, wait_ns: ?u6
     }
     simulator.deliverNotifications();
     simulator.runDeferred();
-    const next = if (simulator.events.peek()) |event| event.key_ns else null;
+    simulator.landFlights();
+    const next = simulator.nextDue();
     if (next == null or next.? > simulator.now_ns) {
-        const wait = wait_ns orelse {
-            if (next == null) return error.Deadlock;
-            simulator.now_ns = next.?;
-            return simulator.collect(completions);
-        };
-        const deadline = simulator.now_ns + wait;
-        simulator.now_ns = if (next) |at| @min(at, deadline) else deadline;
+        if (wait_ns) |wait| {
+            const deadline = simulator.now_ns + wait;
+            simulator.now_ns = if (next) |at| @min(at, deadline) else deadline;
+        } else {
+            simulator.now_ns = next orelse return error.Deadlock;
+        }
+        simulator.landFlights();
     }
     return simulator.collect(completions);
+}
+
+/// The earliest a completion or an arriving datagram is due.
+fn nextDue(simulator: *const Simulator) ?u64 {
+    assert(simulator.events.count <= simulator.events.capacity());
+    assert(simulator.flights.count <= simulator.flights.capacity());
+    const event: ?u64 = if (simulator.events.peek()) |due| due.key_ns else null;
+    const flight: ?u64 = if (simulator.flights.peek()) |due| due.key_ns else null;
+    if (event == null) return flight;
+    if (flight == null) return event;
+    return @min(event.?, flight.?);
 }
 
 fn collect(simulator: *Simulator, completions: []types.Completion) u32 {
@@ -947,12 +1020,17 @@ fn submitSendTo(simulator: *Simulator, state: *OpState) void {
     if (args.segment_bytes != 0 and simulator.chance(simulator.options.faults.gso_refused_ppm)) {
         return simulator.complete(state, -errnoValue(.io), 0);
     }
+    if (simulator.chance(simulator.options.faults.rebind_ppm)) {
+        // A NAT rebind: the same socket, a new port as peers see it.
+        source.external.setPort(simulator.freeUdpPort());
+        assert(!source.external.eql(&source.address));
+    }
     const segment: usize = if (args.segment_bytes == 0) args.bytes.len else args.segment_bytes;
     var offset: usize = 0;
     // One datagram for an empty send; otherwise one per segment.
     while (true) : (offset += segment) { // lint:unbounded-ok — `offset` grows by `segment` ≥ 1 to `bytes.len`.
         const end = @min(offset + segment, args.bytes.len);
-        simulator.deliverDatagram(source.address, args.peer, args.bytes[offset..end]);
+        simulator.deliverDatagram(source.external, args.peer, args.bytes[offset..end]);
         if (end >= args.bytes.len) break;
     }
     simulator.complete(state, @intCast(args.bytes.len), 0);
@@ -960,20 +1038,132 @@ fn submitSendTo(simulator: *Simulator, state: *OpState) void {
 
 fn deliverDatagram(simulator: *Simulator, from: types.IpAddress, to: types.IpAddress, bytes: []const u8) void {
     assert(to.getPort() != 0);
-    if (simulator.chance(simulator.options.faults.drop_ppm)) return;
+    const faults = simulator.options.faults;
+    if (simulator.chance(faults.drop_ppm)) return;
     if (bytes.len > simulator.options.datagram_bytes_max) return;
+    // Decided once, before any copy: a duplicate is the same bytes the wire
+    // carried, so both copies carry the same corruption, and the draws do
+    // not depend on how full the receiver's queue is.
+    var corruption: ?Corruption = null;
+    if (bytes.len >= 1 and simulator.chance(faults.corrupt_ppm)) {
+        corruption = .{
+            .index = @intCast(simulator.prng.below(bytes.len)),
+            // A non-zero XOR: the corrupt octet always differs.
+            .mask = @intCast(1 + simulator.prng.below(255)),
+        };
+    }
+    const copies: u8 = if (simulator.chance(faults.duplicate_ppm)) 2 else 1;
+    assert(copies >= 1 and copies <= 2);
+    // Each copy its own way across the network.
+    for (0..copies) |_| {
+        if (faults.datagram_delay_ns_max == 0) {
+            simulator.landDatagram(from, to, bytes, corruption);
+        } else {
+            const delay = simulator.prng.below(faults.datagram_delay_ns_max + 1);
+            simulator.launchDatagram(from, to, bytes, corruption, delay);
+        }
+    }
+}
+
+/// A datagram reaching its address: queued on the socket that answers to
+/// it, or lost where none does, as the kernel drops it.
+fn landDatagram(simulator: *Simulator, from: types.IpAddress, to: types.IpAddress, bytes: []const u8, corruption: ?Corruption) void {
+    assert(to.getPort() != 0);
+    assert(bytes.len <= simulator.options.datagram_bytes_max);
     for (simulator.udp) |*entry| {
-        if (!entry.open or !entry.address.eql(&to)) continue;
-        if (entry.len == simulator.options.datagrams_max) return;
-        const slot = (entry.head + entry.len) % simulator.options.datagrams_max;
-        const target = entry.slab[@as(usize, slot) * simulator.options.datagram_bytes_max ..][0..bytes.len];
-        @memcpy(target, bytes);
-        entry.lengths[slot] = @intCast(bytes.len);
-        entry.senders[slot] = from;
-        entry.len += 1;
+        if (!entry.open) continue;
+        if (!entry.address.eql(&to) and !entry.external.eql(&to)) continue;
+        simulator.storeDatagram(entry, from, bytes, corruption);
         simulator.pumpUdp(entry);
         return;
     }
+}
+
+/// A datagram onto the network, to land `delay_ns` from now: lost if the
+/// network already holds all it can.
+fn launchDatagram(
+    simulator: *Simulator,
+    from: types.IpAddress,
+    to: types.IpAddress,
+    bytes: []const u8,
+    corruption: ?Corruption,
+    delay_ns: u64,
+) void {
+    assert(bytes.len <= simulator.options.datagram_bytes_max);
+    assert(simulator.flight_free <= simulator.flight_pool.len);
+    if (simulator.flight_free == simulator.flight_pool.len) return;
+    const flight = &simulator.flight_pool[simulator.flight_free];
+    simulator.flight_free = flight.next_free;
+    @memcpy(flight.bytes[0..bytes.len], bytes);
+    flight.key_ns = simulator.now_ns + delay_ns;
+    flight.sequence = simulator.flight_sequence;
+    flight.from = from;
+    flight.to = to;
+    flight.len = @intCast(bytes.len);
+    flight.corruption = corruption;
+    simulator.flight_sequence +%= 1;
+    simulator.flights.insert(flight);
+}
+
+/// Land every datagram due by now, earliest first. Landing only completes
+/// receives, never sends, so nothing launches meanwhile.
+fn landFlights(simulator: *Simulator) void {
+    const in_flight = simulator.flights.count;
+    var landed: u32 = 0;
+    while (simulator.flights.peek()) |flight| : (landed += 1) {
+        assert(landed < in_flight);
+        if (flight.key_ns > simulator.now_ns) return;
+        _ = simulator.flights.pop();
+        simulator.landDatagram(flight.from, flight.to, flight.bytes[0..flight.len], flight.corruption);
+        const index: u32 = @intCast(flight - simulator.flight_pool.ptr);
+        flight.next_free = simulator.flight_free;
+        simulator.flight_free = index;
+    }
+}
+
+/// One changed octet of a datagram.
+const Corruption = struct { index: u16, mask: u8 };
+
+/// Queue one copy of a datagram, if there is room: a full queue drops it,
+/// as a full socket buffer does.
+fn storeDatagram(simulator: *Simulator, entry: *UdpEntry, from: types.IpAddress, bytes: []const u8, corruption: ?Corruption) void {
+    assert(entry.open);
+    assert(bytes.len <= simulator.options.datagram_bytes_max);
+    if (entry.len == simulator.options.datagrams_max) return;
+    const slot = (entry.head + entry.len) % simulator.options.datagrams_max;
+    const target = entry.slab[@as(usize, slot) * simulator.options.datagram_bytes_max ..][0..bytes.len];
+    @memcpy(target, bytes);
+    if (corruption) |change| {
+        assert(change.index < bytes.len);
+        assert(change.mask != 0);
+        target[change.index] ^= change.mask;
+    }
+    entry.lengths[slot] = @intCast(bytes.len);
+    entry.senders[slot] = from;
+    entry.len += 1;
+    assert(entry.len <= simulator.options.datagrams_max);
+}
+
+/// A port for a NAT rebind that no open datagram socket holds, bound or
+/// external: the ephemeral counter is shared with dials and wraps, so a
+/// port it hands out may be one a socket still has.
+fn freeUdpPort(simulator: *Simulator) u16 {
+    // Each open socket holds at most two ports, so this many draws find one.
+    const attempts_max = 2 * @as(u32, simulator.options.udp_sockets_max) + 1;
+    for (0..attempts_max) |_| {
+        const port = simulator.ephemeral().getPort();
+        if (!simulator.udpPortHeld(port)) return port;
+    }
+    @panic("zev simulator: no datagram port free within the bound the open sockets set");
+}
+
+fn udpPortHeld(simulator: *const Simulator, port: u16) bool {
+    assert(port != 0);
+    for (simulator.udp) |*entry| {
+        if (!entry.open) continue;
+        if (entry.address.getPort() == port or entry.external.getPort() == port) return true;
+    }
+    return false;
 }
 
 fn submitWrite(simulator: *Simulator, state: *OpState, handle: types.File, bytes: []const u8) void {
@@ -1142,12 +1332,15 @@ pub fn udpBind(simulator: *Simulator, address: *const types.IpAddress) types.Lis
     var bound = address.*;
     if (bound.getPort() == 0) bound.setPort(simulator.ephemeral().getPort());
     for (simulator.udp) |*entry| {
-        if (entry.open and entry.address.eql(&bound)) return simulator.fail(.address_in_use, error.AddressInUse);
+        if (!entry.open) continue;
+        // A port a rebind took as some socket's external one is in use too.
+        if (entry.address.eql(&bound) or entry.external.eql(&bound)) return simulator.fail(.address_in_use, error.AddressInUse);
     }
     for (simulator.udp, 0..) |*entry, index| {
         if (entry.open) continue;
         entry.open = true;
         entry.address = bound;
+        entry.external = bound;
         entry.head = 0;
         entry.len = 0;
         return @fromBackingInt(@as(i32, @intCast(index)));
