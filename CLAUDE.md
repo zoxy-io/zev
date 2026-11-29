@@ -35,7 +35,8 @@ kqueue, and over io_uring on both architectures. Not yet done:
   spread: every fixed-rate band overlaps, overload capacity was 8,524 and
   8,542 req/s on libxev against 8,507 and 8,134 on zev, every drain was
   clean, and zev's memory budget is 74 KiB (0.03%) larger. The verdict
-  needs the quiet host; zev's own scenarios have no libxev twin either;
+  needs the bench host (below); zev's own scenarios have no libxev twin
+  either;
 - making zoxy-io/zev public: zoxy's `zev-adapter` branch pins zev by
   content hash at 3102a73, and a machine without access to the private
   repository cannot fetch it (only `-Dio-backend=zev` builds ask);
@@ -93,6 +94,17 @@ its gates`); the initial commit holds documents only.
   become a zoxy pin. `<ref>` is the slice's parent commit. macOS cannot run
   it, since kqueue performance is not measured, so these slices need the
   Linux bench host before they commit.
+- **The bench host** is a ThinkPad: Intel Core Ultra 7 258V (x86_64;
+  P-cores 0–3, LP E-cores 4–7), Linux 7.2.15, on AC with the `performance`
+  platform profile. Its guard was checked A/A in #1. Every session runs
+  pinned to one P-core: `taskset -c 2 zig build bench -- --compare <ref>`.
+  Unpinned, runs land on either core type and timer churn's threshold
+  reaches 73%; pinned, every scenario's is 2.8–14% at nine runs. Leave two
+  minutes between sessions. The host's firewall tracks loopback
+  connections, a nine-run session leaves about 128,000 of its 262,144
+  conntrack entries in TIME_WAIT for 120 s, and a full table drops SYNs:
+  a scenario that suddenly takes seconds, with `nf_conntrack: table full`
+  in `journalctl -k`.
 - **Scenarios** (`bench/main.zig`), each chosen because the research found
   it is where loops differ:
   - timer churn at 4,096 live timers, mostly moved later and rarely fired;
