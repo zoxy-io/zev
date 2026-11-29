@@ -184,7 +184,8 @@ a virtual clock that jumps to the next event, and a seeded adversary:
   sockets arrive in any order);
 - short reads and writes;
 - connection resets on a transfer attempt, or transfers that fail under
-  kernel pressure (ENOMEM) and leave the connection as it was;
+  kernel pressure and leave the connection as it was, and dials that
+  fail under it (ENOMEM unless a scenario names another errno);
 - dials refused, or black-holed until cancelled (also a full backlog);
 - datagrams, each segment of a segmented send on its own: dropped,
   duplicated (each copy its own receive), corrupted (one octet changed,

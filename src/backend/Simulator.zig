@@ -59,9 +59,18 @@ pub const Faults = struct {
     partial_ppm: u32,
     /// A transfer attempt resets its connection instead.
     reset_ppm: u32,
-    /// A transfer attempt fails under kernel pressure (ENOMEM) instead; the
-    /// connection is untouched and the next attempt may succeed.
+    /// A transfer attempt fails under kernel pressure instead, with
+    /// `pressure_errno`; the connection is untouched and the next attempt
+    /// may succeed.
     pressure_ppm: u32,
+    /// A dial fails under kernel pressure instead, with `pressure_errno`:
+    /// the exhaustion `socket()` meets (ENFILE) or `connect()` does
+    /// (EADDRNOTAVAIL), our own and not the origin's verdict, as a refusal
+    /// is.
+    dial_pressure_ppm: u32,
+    /// The errno a pressure fault fails with: ENOMEM unless a scenario
+    /// names another, so each class a caller tells apart is reachable.
+    pressure_errno: Errno,
     /// A dial with a listener behind it is refused anyway.
     refuse_ppm: u32,
     /// A dial never completes; only a cancel ends it.
@@ -93,6 +102,8 @@ pub const Faults = struct {
         .partial_ppm = 0,
         .reset_ppm = 0,
         .pressure_ppm = 0,
+        .dial_pressure_ppm = 0,
+        .pressure_errno = .out_of_memory,
         .refuse_ppm = 0,
         .black_hole_ppm = 0,
         .drop_ppm = 0,
@@ -331,6 +342,8 @@ pub fn init(simulator: *Simulator, allocator: std.mem.Allocator, config: contrac
     assert(options.socket_buffer_bytes >= 1);
     // A datagram held longer than this is a lost one: model it as a drop.
     assert(options.faults.datagram_delay_ns_max <= std.time.ns_per_hour);
+    // A pressure fault is a failure: never a cancel, which only a cancel makes.
+    assert(options.faults.pressure_errno != .canceled);
     const entries = config.completion_entries;
     simulator.* = .{
         .options = options,
@@ -748,6 +761,7 @@ fn submitConnect(simulator: *Simulator, state: *OpState, address: *const types.A
     };
     if (simulator.chance(faults.refuse_ppm)) return simulator.complete(state, -errnoValue(.refused), 0);
     if (simulator.chance(faults.unreachable_ppm)) return simulator.complete(state, -errnoValue(.unreachable_host), 0);
+    if (simulator.chance(faults.dial_pressure_ppm)) return simulator.complete(state, -errnoValue(faults.pressure_errno), 0);
     // A full backlog drops the handshake, as a kernel drops the SYN.
     if (simulator.chance(faults.black_hole_ppm) or listener.backlog_len == listener.backlog_max) return simulator.hang(state);
     const client = simulator.allocStream() orelse return simulator.complete(state, -errnoValue(.out_of_memory), 0);
@@ -857,7 +871,7 @@ fn pumpRecv(simulator: *Simulator, index: u16) void {
         return;
     }
     if (simulator.chance(simulator.options.faults.pressure_ppm)) {
-        return simulator.finishRecv(stream, state, -errnoValue(.out_of_memory), 0);
+        return simulator.finishRecv(stream, state, -errnoValue(simulator.options.faults.pressure_errno), 0);
     }
     var flags: u32 = 0;
     const target: []u8 = switch (state.operation) {
@@ -906,7 +920,7 @@ fn pumpSend(simulator: *Simulator, index: u16) void {
         return;
     }
     if (simulator.chance(simulator.options.faults.pressure_ppm)) {
-        return simulator.finishSend(stream, state, -errnoValue(.out_of_memory));
+        return simulator.finishSend(stream, state, -errnoValue(simulator.options.faults.pressure_errno));
     }
     const bytes = state.operation.send.bytes;
     const moved = simulator.transferLength(@min(free, bytes.len));

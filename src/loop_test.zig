@@ -1111,3 +1111,19 @@ test "loop: a short-writing file takes part of each write, at least a byte, and 
     try testing.expect(writes >= 2);
     try testing.expectEqualStrings(line, loop.backend.fileBytes(file));
 }
+
+test "loop: a dial under certain pressure fails with the errno the faults name" {
+    var faults = Simulator.Faults.none;
+    faults.dial_pressure_ppm = 1_000_000;
+    faults.pressure_errno = .address_unavailable;
+    var loop: Io = undefined;
+    try loop.init(testing.allocator, options(12, faults));
+    defer loop.deinit(testing.allocator);
+    const listener = try loop.listen(&loopback, .{ .backlog = 4, .reuse_port = false });
+    defer loop.closeListener(listener);
+    const address: types.Address = .{ .ip = loop.listenerAddress(listener) };
+    var aimed: Aimed = .{};
+    try aimed.connectPair(&loop, &address, null);
+    try testing.expectError(error.Unexpected, aimed.connected.?.value);
+    try testing.expectEqual(types.ErrorClass.address_unavailable, Io.errorClass(aimed.connected.?.errno));
+}

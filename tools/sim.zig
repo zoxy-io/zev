@@ -143,8 +143,12 @@ fn faultsFor(draw: *Simulator.Prng) Simulator.Faults {
         .duplicate_ppm = 0,
         .corrupt_ppm = 0,
         .rebind_ppm = 0,
-        // Drawn last, so the knobs before it keep each seed's values.
+        // Drawn last, so the knobs before them keep each seed's values.
         .pressure_ppm = @intCast(draw.below(2_000)),
+        .dial_pressure_ppm = @intCast(draw.below(20_000)),
+        // The workload tells no class of failure from another, so one errno
+        // serves; a caller that does (zoxy's harness) draws it per seed.
+        .pressure_errno = .out_of_memory,
     };
 }
 
