@@ -39,11 +39,13 @@ kqueue, and over io_uring on both architectures. Not yet done:
   `zev-adapter` onto zoxy `main` and its PR;
 - making zoxy-io/zev public: zoxy's `zev-adapter` branch pins zev by
   content hash at 3102a73, and a machine without access to the private
-  repository cannot fetch it (only `-Dio-backend=zev` builds ask);
-- the first A/B measurements the performance review asked for: several
-  accepts armed per listener (or multishot accept), `RECVSEND_POLL_FIRST`
-  on buffer-select receives, the timer heap's layout, and cancels with
-  `IOSQE_CQE_SKIP_SUCCESS`.
+  repository cannot fetch it (only `-Dio-backend=zev` builds ask).
+
+The performance review's first A/B measurements are done (#5–#8): several
+accepts armed per listener or multishot accept, `RECVSEND_POLL_FIRST` on
+buffer-select receives, and cancels with `IOSQE_CQE_SKIP_SUCCESS` showed no
+win and stay out (DESIGN.md §8, §11); the timer heap stays binary, a 4-ary
+one measuring slower, and its sifts now move a hole (timer churn −3.4%).
 
 The first commit `--compare` can build as a baseline is the one that
 added the library (`zev: the event loop library, its three backends and
