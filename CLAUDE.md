@@ -26,7 +26,9 @@ every bench scenario pass and the size guards hold. zoxy's adapter onto
 zev — the report's first adoption step — is `src/io/ZevIo.zig` on zoxy's
 `zev-adapter` branch, selected by `-Dio-backend=zev`; zoxy's contract
 scenarios and its live gate (`smoke` and `smoke-release`) pass on it over
-kqueue, and over io_uring on both architectures. Not yet done:
+kqueue, and over io_uring on both architectures. zoxy-io/zev is public
+since 2026-11-29 (#9), so a `-Dio-backend=zev` build fetches the pin
+anonymously, CI included, with no seeding. Not yet done:
 
 - merging the adapter. The A/B it exists for ran on the bench host (#2):
   zoxy's benchmark (`bench/run.zig`, ReleaseSafe, five ABBA rounds of
@@ -36,10 +38,7 @@ kqueue, and over io_uring on both architectures. Not yet done:
   its latency thresholds are 15–125%, as noisy as the rows that never
   touch zoxy, and its overload row is fixed by the admission ratio
   (5,003 req/s on both), not by the loop. What is left is rebasing
-  `zev-adapter` onto zoxy `main` and its PR;
-- making zoxy-io/zev public: zoxy's `zev-adapter` branch pins zev by
-  content hash at 3102a73, and a machine without access to the private
-  repository cannot fetch it (only `-Dio-backend=zev` builds ask).
+  `zev-adapter` onto zoxy `main` and its PR.
 
 The performance review's first A/B measurements are done (#5–#8): several
 accepts armed per listener or multishot accept, `RECVSEND_POLL_FIRST` on
