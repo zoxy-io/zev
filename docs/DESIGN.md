@@ -244,6 +244,22 @@ one ring-mapped provided-buffer group, `SEND` with `MSG_NOSIGNAL`,
 `ASYNC_CANCEL`. A full submission queue is flushed inline (a submit-only
 enter, which runs no callbacks); a second failure is a broken invariant.
 
+Measured and kept out, on the bench host (`--compare`, pinned):
+
+- **Batched accepts** (#5). Arming 8 or 32 single-shot accepts per
+  listener, or one multishot accept (`IORING_ACCEPT_MULTISHOT`), moved
+  the accept burst by −1.2%, −2.2% and −3.0%, each inside the guard's
+  threshold (7.8–15.5%). The burst costs 6.1–6.5 µs per connection, almost
+  all of it the kernel's handshake and socket setup, so an SQE and a CQE
+  per accept leave little to batch. One single-shot accept per listener
+  stays, and multishot's contract change (a delivery that leaves its cell
+  armed) is not made.
+- **`IORING_RECVSEND_POLL_FIRST` on buffer-select receives** (#6). Head
+  receives at 1,000 connections, a tenth speaking, moved by −0.5% against
+  a 10.2% threshold; nothing else moved. With no measured benefit, the
+  flag would add only a probe and a poll round trip on a socket that
+  already holds data, which no scenario measures.
+
 ## 9. The kqueue backend
 
 Readiness emulating completion. Sockets are non-blocking. Each op is
