@@ -183,7 +183,8 @@ a virtual clock that jumps to the next event, and a seeded adversary:
 - every completion delayed by a uniform draw (completions on different
   sockets arrive in any order);
 - short reads and writes;
-- connection resets on a transfer attempt;
+- connection resets on a transfer attempt, or transfers that fail under
+  kernel pressure (ENOMEM) and leave the connection as it was;
 - dials refused, or black-holed until cancelled (also a full backlog);
 - datagrams, each segment of a segmented send on its own: dropped,
   duplicated (each copy its own receive), corrupted (one octet changed,
@@ -202,6 +203,16 @@ a virtual clock that jumps to the next event, and a seeded adversary:
   as it can a queued kernel op, and a full file that fails rather than
   writing zero bytes;
 - virtual time charged per reap, so the frozen clock is stale.
+
+Odds cannot say "this one", so a test can also aim a fault at the next
+operation of a kind: `failNextAccept` on a listener (the connection stays
+queued), `failNextDial` to a destination (one-shot, several in turn),
+`blackHole` for a destination (every dial hangs until cancelled, whether
+anything listens or not), `failNextSetOption`, and `failNextTransfer` on a
+socket (its next receive or send, failed as soon as it is armed). Each
+fails with the errno the test names, from the simulator's own `Errno`, so
+what is exercised is the caller's mapping of zev's error classes; none
+draws from the PRNG, so aiming one moves no other fate.
 
 It is never kinder than the kernel: a cancel that loses the race leaves the
 target's own result, end of stream consumes no provided buffer, a closed

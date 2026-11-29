@@ -580,3 +580,280 @@ test "loop: a datagram in flight lands on the socket holding its address when it
     try loop.run();
     try testing.expectError(error.Canceled, receiver.got[0].?.value);
 }
+
+/// A stream op of each kind and what it delivered, for the aimed faults.
+const Aimed = struct {
+    owner: Io.Owner = .{},
+    accept: Io.Op = .{},
+    dial: Io.Op = .{},
+    recv: Io.Op = .{},
+    send: Io.Op = .{},
+    buffer: [8]u8 = undefined,
+    accepted: ?types.Accept = null,
+    connected: ?types.Connect = null,
+    received: ?types.Recv = null,
+    selected: ?types.RecvSelect = null,
+    sent: ?types.Send = null,
+
+    fn onSelect(aimed: *Aimed, outcome: types.RecvSelect) void {
+        aimed.selected = outcome;
+    }
+
+    fn onAccept(aimed: *Aimed, outcome: types.Accept) void {
+        aimed.accepted = outcome;
+    }
+
+    fn onConnect(aimed: *Aimed, outcome: types.Connect) void {
+        aimed.connected = outcome;
+    }
+
+    fn onRecv(aimed: *Aimed, outcome: types.Recv) void {
+        aimed.received = outcome;
+    }
+
+    fn onSend(aimed: *Aimed, outcome: types.Send) void {
+        aimed.sent = outcome;
+    }
+
+    /// Dial `address` and, when `listener` is given, accept the connection.
+    fn connectPair(aimed: *Aimed, loop: *Io, address: *const types.Address, listener: ?types.Listener) !void {
+        aimed.connected = null;
+        aimed.accepted = null;
+        if (listener) |handle| loop.accept(Aimed, .accept, aimed, handle, onAccept);
+        loop.connect(Aimed, .dial, aimed, address, onConnect);
+        try loop.run();
+    }
+};
+
+test "loop: an aimed dial fault fails that dial with its errno, and the next goes through" {
+    var loop: Io = undefined;
+    try loop.init(testing.allocator, options(7, Simulator.Faults.none));
+    defer loop.deinit(testing.allocator);
+    const listener = try loop.listen(&loopback, .{ .backlog = 4, .reuse_port = false });
+    defer loop.closeListener(listener);
+    const address: types.Address = .{ .ip = loop.listenerAddress(listener) };
+    const prng = loop.backend.prng.state;
+    loop.backend.failNextDial(&address, .address_unavailable);
+    var aimed: Aimed = .{};
+
+    try aimed.connectPair(&loop, &address, null);
+    try testing.expectError(error.Unexpected, aimed.connected.?.value);
+    try testing.expectEqual(types.ErrorClass.address_unavailable, Io.errorClass(aimed.connected.?.errno));
+    // No draw for it, so no other fate moved.
+    try testing.expectEqualSlices(u64, &prng, &loop.backend.prng.state);
+
+    try aimed.connectPair(&loop, &address, listener);
+    loop.closeSocket(try aimed.connected.?.value);
+    loop.closeSocket(try aimed.accepted.?.value);
+}
+
+test "loop: a black-holed destination hangs every dial until it is cancelled" {
+    var loop: Io = undefined;
+    try loop.init(testing.allocator, options(7, Simulator.Faults.none));
+    defer loop.deinit(testing.allocator);
+    const listener = try loop.listen(&loopback, .{ .backlog = 4, .reuse_port = false });
+    defer loop.closeListener(listener);
+    const listening: types.Address = .{ .ip = loop.listenerAddress(listener) };
+    // Nothing listens on the port after it: a black hole is not a refusal.
+    var nowhere = listening;
+    nowhere.ip.setPort(listening.ip.getPort() + 1);
+    for ([_]types.Address{ listening, nowhere }) |address| {
+        loop.backend.blackHole(&address);
+        var aimed: Aimed = .{};
+        loop.connect(Aimed, .dial, &aimed, &address, Aimed.onConnect);
+        try testing.expectError(error.Deadlock, loop.run());
+        try testing.expect(aimed.connected == null);
+        loop.cancel(Aimed, .dial, &aimed);
+        try loop.run();
+        try testing.expectError(error.Canceled, aimed.connected.?.value);
+    }
+}
+
+test "loop: an aimed accept fault fails one accept and leaves the connection queued" {
+    var loop: Io = undefined;
+    try loop.init(testing.allocator, options(7, Simulator.Faults.none));
+    defer loop.deinit(testing.allocator);
+    const listener = try loop.listen(&loopback, .{ .backlog = 4, .reuse_port = false });
+    defer loop.closeListener(listener);
+    const address: types.Address = .{ .ip = loop.listenerAddress(listener) };
+    loop.backend.failNextAccept(listener, .fd_limit);
+    var aimed: Aimed = .{};
+
+    try aimed.connectPair(&loop, &address, listener);
+    const client = try aimed.connected.?.value;
+    try testing.expectError(error.Unexpected, aimed.accepted.?.value);
+    try testing.expectEqual(types.ErrorClass.fd_limit, Io.errorClass(aimed.accepted.?.errno));
+    loop.accept(Aimed, .accept, &aimed, listener, Aimed.onAccept);
+    try loop.run();
+    loop.closeSocket(try aimed.accepted.?.value);
+    loop.closeSocket(client);
+}
+
+test "loop: aimed option faults fail the next option calls in order, then none" {
+    var loop: Io = undefined;
+    try loop.init(testing.allocator, options(7, Simulator.Faults.none));
+    defer loop.deinit(testing.allocator);
+    const listener = try loop.listen(&loopback, .{ .backlog = 4, .reuse_port = false });
+    defer loop.closeListener(listener);
+    const address: types.Address = .{ .ip = loop.listenerAddress(listener) };
+    var aimed: Aimed = .{};
+    try aimed.connectPair(&loop, &address, listener);
+    const client = try aimed.connected.?.value;
+    defer loop.closeSocket(client);
+    const server = try aimed.accepted.?.value;
+    defer loop.closeSocket(server);
+
+    loop.backend.failNextSetOption(.out_of_memory);
+    loop.backend.failNextSetOption(.invalid);
+    try testing.expectError(error.Unexpected, loop.setNodelay(client));
+    try testing.expectEqual(types.ErrorClass.out_of_memory, Io.errorClass(loop.lastErrno()));
+    try testing.expectError(error.Unexpected, loop.setLingerRst(server));
+    try testing.expectEqual(types.ErrorClass.other, Io.errorClass(loop.lastErrno()));
+    // The failed call set nothing: the server closes gracefully, no reset.
+    try testing.expect(!loop.backend.streams[@intCast(@backingInt(server))].linger_rst);
+    try loop.setNodelay(client);
+}
+
+test "loop: an aimed transfer fault fails that socket's next op at once, and the connection serves on" {
+    var loop: Io = undefined;
+    try loop.init(testing.allocator, options(7, Simulator.Faults.none));
+    defer loop.deinit(testing.allocator);
+    const listener = try loop.listen(&loopback, .{ .backlog = 4, .reuse_port = false });
+    defer loop.closeListener(listener);
+    const address: types.Address = .{ .ip = loop.listenerAddress(listener) };
+    var aimed: Aimed = .{};
+    try aimed.connectPair(&loop, &address, listener);
+    const client = try aimed.connected.?.value;
+    defer loop.closeSocket(client);
+    const server = try aimed.accepted.?.value;
+    defer loop.closeSocket(server);
+
+    // No data is coming, and the receive fails anyway: it was armed.
+    loop.backend.failNextTransfer(server, .no_buffers);
+    loop.recv(Aimed, .recv, &aimed, server, &aimed.buffer, Aimed.onRecv);
+    try loop.run();
+    try testing.expectError(error.Unexpected, aimed.received.?.value);
+    try testing.expectEqual(types.ErrorClass.no_buffers, Io.errorClass(aimed.received.?.errno));
+
+    // And the send path, with room for it in the peer's buffer.
+    loop.backend.failNextTransfer(client, .out_of_memory);
+    loop.send(Aimed, .send, &aimed, client, "on", Aimed.onSend);
+    try loop.run();
+    try testing.expectError(error.Unexpected, aimed.sent.?.value);
+    try testing.expectEqual(types.ErrorClass.out_of_memory, Io.errorClass(aimed.sent.?.errno));
+
+    loop.send(Aimed, .send, &aimed, client, "on", Aimed.onSend);
+    loop.recv(Aimed, .recv, &aimed, server, &aimed.buffer, Aimed.onRecv);
+    try loop.run();
+    try testing.expectEqual(@as(u32, 2), try aimed.sent.?.value);
+    try testing.expectEqualStrings("on", aimed.buffer[0..try aimed.received.?.value]);
+}
+
+test "loop: an aimed transfer fault never consumed goes with its socket" {
+    var loop: Io = undefined;
+    try loop.init(testing.allocator, options(7, Simulator.Faults.none));
+    defer loop.deinit(testing.allocator);
+    const listener = try loop.listen(&loopback, .{ .backlog = 4, .reuse_port = false });
+    defer loop.closeListener(listener);
+    const address: types.Address = .{ .ip = loop.listenerAddress(listener) };
+    var aimed: Aimed = .{};
+    try aimed.connectPair(&loop, &address, listener);
+    const server = try aimed.accepted.?.value;
+    const slot: usize = @intCast(@backingInt(server));
+    loop.backend.failNextTransfer(server, .out_of_memory);
+    loop.closeSocket(server);
+    loop.closeSocket(try aimed.connected.?.value);
+    try testing.expect(loop.backend.streams[slot].fault == null);
+    // The slot's next tenant transfers cleanly.
+    try aimed.connectPair(&loop, &address, listener);
+    const client = try aimed.connected.?.value;
+    defer loop.closeSocket(client);
+    const reused = try aimed.accepted.?.value;
+    defer loop.closeSocket(reused);
+    loop.send(Aimed, .send, &aimed, client, "ok", Aimed.onSend);
+    loop.recv(Aimed, .recv, &aimed, reused, &aimed.buffer, Aimed.onRecv);
+    try loop.run();
+    try testing.expectEqualStrings("ok", aimed.buffer[0..try aimed.received.?.value]);
+}
+
+test "loop: aimed dial faults are taken in turn per destination, a unix path among them" {
+    var loop: Io = undefined;
+    try loop.init(testing.allocator, options(7, Simulator.Faults.none));
+    defer loop.deinit(testing.allocator);
+    const listener = try loop.listen(&loopback, .{ .backlog = 4, .reuse_port = false });
+    defer loop.closeListener(listener);
+    const address: types.Address = .{ .ip = loop.listenerAddress(listener) };
+    const path = "/zev-aimed.sock";
+    const unix: types.Address = .{ .unix = path };
+    const unix_listener = try loop.listen(&unix, .{ .backlog = 4, .reuse_port = false });
+    defer loop.backend.testUnlink(path);
+    defer loop.closeListener(unix_listener);
+    loop.backend.failNextDial(&address, .address_unavailable);
+    loop.backend.failNextDial(&unix, .fd_limit);
+    loop.backend.failNextDial(&address, .out_of_memory);
+    var aimed: Aimed = .{};
+
+    // The unix path's fault is its own, though injected after the first.
+    const expected = [_]struct { to: *const types.Address, class: types.ErrorClass }{
+        .{ .to = &unix, .class = .fd_limit },
+        .{ .to = &address, .class = .address_unavailable },
+        .{ .to = &address, .class = .out_of_memory },
+    };
+    for (expected) |dial| {
+        try aimed.connectPair(&loop, dial.to, null);
+        try testing.expectError(error.Unexpected, aimed.connected.?.value);
+        try testing.expectEqual(dial.class, Io.errorClass(aimed.connected.?.errno));
+    }
+    try aimed.connectPair(&loop, &unix, unix_listener);
+    loop.closeSocket(try aimed.connected.?.value);
+    loop.closeSocket(try aimed.accepted.?.value);
+
+    loop.backend.blackHole(&unix);
+    loop.connect(Aimed, .dial, &aimed, &unix, Aimed.onConnect);
+    aimed.connected = null;
+    try testing.expectError(error.Deadlock, loop.run());
+    loop.cancel(Aimed, .dial, &aimed);
+    try loop.run();
+    try testing.expectError(error.Canceled, aimed.connected.?.value);
+}
+
+test "loop: under certain kernel pressure a transfer fails out of memory, and the connection stays" {
+    var loop: Io = undefined;
+    try loop.init(testing.allocator, options(7, Simulator.Faults.none));
+    defer loop.deinit(testing.allocator);
+    const listener = try loop.listen(&loopback, .{ .backlog = 4, .reuse_port = false });
+    defer loop.closeListener(listener);
+    const address: types.Address = .{ .ip = loop.listenerAddress(listener) };
+    var aimed: Aimed = .{};
+    try aimed.connectPair(&loop, &address, listener);
+    const client = try aimed.connected.?.value;
+    defer loop.closeSocket(client);
+    const server = try aimed.accepted.?.value;
+    defer loop.closeSocket(server);
+
+    loop.backend.options.faults.pressure_ppm = 1_000_000;
+    loop.send(Aimed, .send, &aimed, client, "hi", Aimed.onSend);
+    try loop.run();
+    try testing.expectError(error.Unexpected, aimed.sent.?.value);
+    try testing.expectEqual(types.ErrorClass.out_of_memory, Io.errorClass(aimed.sent.?.errno));
+    loop.backend.options.faults.pressure_ppm = 0;
+    loop.send(Aimed, .send, &aimed, client, "hi", Aimed.onSend);
+    try loop.run();
+    try testing.expectEqual(@as(u32, 2), try aimed.sent.?.value);
+
+    // Data waits, and the receive fails anyway, taking no provided buffer.
+    loop.backend.options.faults.pressure_ppm = 1_000_000;
+    const free = loop.backend.buffer_free_len;
+    loop.recvSelect(Aimed, .recv, &aimed, server, Aimed.onSelect);
+    try loop.run();
+    try testing.expectError(error.Unexpected, aimed.selected.?.value);
+    try testing.expectEqual(types.ErrorClass.out_of_memory, Io.errorClass(aimed.selected.?.errno));
+    try testing.expectEqual(free, loop.backend.buffer_free_len);
+    loop.recv(Aimed, .recv, &aimed, server, &aimed.buffer, Aimed.onRecv);
+    try loop.run();
+    try testing.expectError(error.Unexpected, aimed.received.?.value);
+    loop.backend.options.faults.pressure_ppm = 0;
+    loop.recv(Aimed, .recv, &aimed, server, &aimed.buffer, Aimed.onRecv);
+    try loop.run();
+    try testing.expectEqualStrings("hi", aimed.buffer[0..try aimed.received.?.value]);
+}

@@ -112,6 +112,8 @@ fn faultsFor(draw: *Simulator.Prng) Simulator.Faults {
         .duplicate_ppm = 0,
         .corrupt_ppm = 0,
         .rebind_ppm = 0,
+        // Drawn last, so the knobs before it keep each seed's values.
+        .pressure_ppm = @intCast(draw.below(2_000)),
     };
 }
 

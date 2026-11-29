@@ -43,6 +43,10 @@ pub const Errno = enum(u16) {
     no_space = 11,
     address_in_use = 12,
     name_too_long = 13,
+    /// EADDRNOTAVAIL: the ephemeral port range is exhausted.
+    address_unavailable = 14,
+    /// EINVAL: a failure in no class worth acting on differently.
+    invalid = 15,
 };
 
 pub const Faults = struct {
@@ -55,6 +59,9 @@ pub const Faults = struct {
     partial_ppm: u32,
     /// A transfer attempt resets its connection instead.
     reset_ppm: u32,
+    /// A transfer attempt fails under kernel pressure (ENOMEM) instead; the
+    /// connection is untouched and the next attempt may succeed.
+    pressure_ppm: u32,
     /// A dial with a listener behind it is refused anyway.
     refuse_ppm: u32,
     /// A dial never completes; only a cancel ends it.
@@ -85,6 +92,7 @@ pub const Faults = struct {
         .tick_ns_max = 0,
         .partial_ppm = 0,
         .reset_ppm = 0,
+        .pressure_ppm = 0,
         .refuse_ppm = 0,
         .black_hole_ppm = 0,
         .drop_ppm = 0,
@@ -187,6 +195,8 @@ const Stream = struct {
     write_shut: bool = false,
     reset: bool = false,
     linger_rst: bool = false,
+    /// A test's fault for the next transfer on this socket (`failNextTransfer`).
+    fault: ?Errno = null,
     recv_op: ?*OpState = null,
     send_op: ?*OpState = null,
     /// Ops armed on this socket, pending or scheduled.
@@ -203,6 +213,8 @@ const ListenerEntry = struct {
     backlog_len: u8 = 0,
     backlog_max: u8 = 0,
     accept_op: ?*OpState = null,
+    /// A test's fault for the next accept (`failNextAccept`).
+    accept_fault: ?Errno = null,
 };
 
 const UdpEntry = struct {
@@ -287,6 +299,16 @@ port_next: u16,
 memory: []u8,
 /// The errno behind the last synchronous call that failed (`lastErrno`).
 sync_errno: u16,
+/// Faults a test aimed at the next dial to a destination (`failNextDial`),
+/// consumed by the first dial that matches, in the order injected.
+dial_faults: [aimed_faults_max]DialFault,
+dial_faults_len: u8,
+/// Faults a test aimed at the next option calls (`failNextSetOption`), in order.
+set_option_faults: [aimed_faults_max]Errno,
+set_option_faults_len: u8,
+/// Destinations a test black-holed (`blackHole`): every dial to one hangs.
+black_holes: [aimed_faults_max]Destination,
+black_holes_len: u8,
 
 pub fn init(simulator: *Simulator, allocator: std.mem.Allocator, config: contract.Config(Options)) InitError!void {
     const options = config.backend;
@@ -326,6 +348,12 @@ pub fn init(simulator: *Simulator, allocator: std.mem.Allocator, config: contrac
         .port_next = ephemeral_port_first,
         .memory = undefined,
         .sync_errno = 0,
+        .dial_faults = undefined,
+        .dial_faults_len = 0,
+        .set_option_faults = undefined,
+        .set_option_faults_len = 0,
+        .black_holes = undefined,
+        .black_holes_len = 0,
     };
     errdefer allocator.free(simulator.event_pool);
     simulator.event_slots = try allocator.alloc(*Event, entries);
@@ -436,6 +464,8 @@ pub fn errorClass(errno: u16) types.ErrorClass {
         .no_space => .other,
         .address_in_use => .address_in_use,
         .name_too_long => .other,
+        .address_unavailable => .address_unavailable,
+        .invalid => .other,
     };
 }
 
@@ -672,6 +702,9 @@ fn submitConnect(simulator: *Simulator, state: *OpState, address: *const types.A
     assert(state.status == .pending);
     assert(simulator.streams.len >= 2);
     const faults = simulator.options.faults;
+    // A test's aim first, and no draw for it: a black hole, then a fault.
+    if (simulator.blackHoled(address)) return;
+    if (simulator.takeDialFault(address)) |code| return simulator.complete(state, -errnoValue(code), 0);
     const listener = simulator.routeListener(address) orelse {
         return simulator.complete(state, -errnoValue(.refused), 0);
     };
@@ -716,6 +749,12 @@ fn pumpListener(simulator: *Simulator, listener: *ListenerEntry) void {
     assert(listener.backlog_len <= listener.backlog_max);
     const state = listener.accept_op orelse return;
     if (listener.backlog_len == 0) return;
+    if (listener.accept_fault) |code| {
+        // As under the fd limit, the connection stays queued.
+        listener.accept_fault = null;
+        listener.accept_op = null;
+        return simulator.complete(state, -errnoValue(code), 0);
+    }
     if (simulator.chance(simulator.options.faults.fd_limit_ppm)) {
         // The connection stays queued, as in the kernel's backlog.
         listener.accept_op = null;
@@ -767,6 +806,10 @@ fn pumpRecv(simulator: *Simulator, index: u16) void {
     const stream = &simulator.streams[index];
     const state = stream.recv_op orelse return;
     if (stream.reset) return simulator.finishRecv(stream, state, -errnoValue(.reset), 0);
+    if (stream.fault) |code| {
+        stream.fault = null;
+        return simulator.finishRecv(stream, state, -errnoValue(code), 0);
+    }
     if (stream.inbox_len == 0) {
         if (stream.peer_write_closed or stream.read_shut) simulator.finishRecv(stream, state, 0, 0);
         return;
@@ -774,6 +817,9 @@ fn pumpRecv(simulator: *Simulator, index: u16) void {
     if (simulator.chance(simulator.options.faults.reset_ppm)) {
         simulator.resetConnection(index);
         return;
+    }
+    if (simulator.chance(simulator.options.faults.pressure_ppm)) {
+        return simulator.finishRecv(stream, state, -errnoValue(.out_of_memory), 0);
     }
     var flags: u32 = 0;
     const target: []u8 = switch (state.operation) {
@@ -807,6 +853,10 @@ fn pumpSend(simulator: *Simulator, index: u16) void {
     const stream = &simulator.streams[index];
     const state = stream.send_op orelse return;
     if (stream.reset) return simulator.finishSend(stream, state, -errnoValue(.reset));
+    if (stream.fault) |code| {
+        stream.fault = null;
+        return simulator.finishSend(stream, state, -errnoValue(code));
+    }
     if (stream.write_shut) return simulator.finishSend(stream, state, -errnoValue(.broken_pipe));
     if (stream.peer == index_none) return simulator.finishSend(stream, state, -errnoValue(.broken_pipe));
     const peer = &simulator.streams[stream.peer];
@@ -816,6 +866,9 @@ fn pumpSend(simulator: *Simulator, index: u16) void {
     if (simulator.chance(simulator.options.faults.reset_ppm)) {
         simulator.resetConnection(index);
         return;
+    }
+    if (simulator.chance(simulator.options.faults.pressure_ppm)) {
+        return simulator.finishSend(stream, state, -errnoValue(.out_of_memory));
     }
     const bytes = state.operation.send.bytes;
     const moved = simulator.transferLength(@min(free, bytes.len));
@@ -1421,12 +1474,14 @@ pub fn shutdown(simulator: *Simulator, socket: types.Socket, how: types.Shutdown
 pub fn setNodelay(simulator: *Simulator, socket: types.Socket) types.SetOptionError!void {
     assert(streamIndex(socket) < simulator.streams.len);
     assert(simulator.streams[streamIndex(socket)].open);
+    try simulator.takeSetOptionFault();
 }
 
 pub fn setLingerRst(simulator: *Simulator, socket: types.Socket) types.SetOptionError!void {
     assert(streamIndex(socket) < simulator.streams.len);
     const stream = &simulator.streams[streamIndex(socket)];
     assert(stream.open);
+    try simulator.takeSetOptionFault();
     stream.linger_rst = true;
 }
 
@@ -1491,6 +1546,138 @@ pub fn openSockets(simulator: *const Simulator) u32 {
     var count: u32 = 0;
     for (simulator.streams) |stream| count += @intFromBool(stream.open);
     return count;
+}
+
+// --- Aimed faults ----------------------------------------------------------
+//
+// A test aims one of these at the next operation of a kind, where the odds
+// in `Faults` cannot say "this one". Each carries the errno the operation
+// fails with, so the caller's `errorClass` mapping is what gets exercised,
+// and none draws from the PRNG: injecting one moves no other fate.
+
+/// The most aimed faults of each table pending at once.
+pub const aimed_faults_max: u8 = 8;
+
+comptime {
+    // `Destination.path_len` holds a unix path's length.
+    assert(unix_path_bytes_max <= std.math.maxInt(u8));
+}
+
+/// A destination as a test names it: copied, so the caller's bytes need
+/// not outlive the call.
+const Destination = struct {
+    ip: types.IpAddress = unspecified,
+    path: [unix_path_bytes_max]u8 = undefined,
+    path_len: u8 = 0,
+    unix: bool = false,
+
+    fn of(address: *const types.Address) Destination {
+        switch (address.*) {
+            .ip => |ip| return .{ .ip = ip },
+            .unix => |path| {
+                assert(path.len >= 1 and path.len <= unix_path_bytes_max);
+                var destination: Destination = .{ .unix = true, .path_len = @intCast(path.len) };
+                @memcpy(destination.path[0..path.len], path);
+                return destination;
+            },
+        }
+    }
+
+    fn matches(destination: *const Destination, address: *const types.Address) bool {
+        assert(destination.unix or destination.path_len == 0);
+        return switch (address.*) {
+            .ip => |ip| !destination.unix and destination.ip.eql(&ip),
+            .unix => |path| destination.unix and std.mem.eql(u8, destination.path[0..destination.path_len], path),
+        };
+    }
+};
+
+const DialFault = struct { destination: Destination, code: Errno };
+
+/// The next accept on `handle` that finds a connection fails with `code`;
+/// the connection stays queued for the accept after it. One at a time per
+/// listener: a test aims the next only once this one has fired.
+pub fn failNextAccept(simulator: *Simulator, handle: types.Listener, code: Errno) void {
+    const listener = &simulator.listeners[listenerIndex(handle)];
+    assert(listener.open);
+    assert(listener.accept_fault == null);
+    assert(code != .canceled);
+    listener.accept_fault = code;
+}
+
+/// The next dial to `address` fails with `code`, before any listener is
+/// consulted. One-shot: the dial after it goes through, unless another is
+/// injected (each consumed in turn).
+pub fn failNextDial(simulator: *Simulator, address: *const types.Address, code: Errno) void {
+    assert(simulator.dial_faults_len < aimed_faults_max);
+    assert(code != .canceled);
+    simulator.dial_faults[simulator.dial_faults_len] = .{ .destination = .of(address), .code = code };
+    simulator.dial_faults_len += 1;
+}
+
+/// Every dial to `address` from now on hangs until cancelled, whether or
+/// not anything listens there. The address as dialled, exactly: a black
+/// hole on a wildcard address catches no dial to a concrete one. A black
+/// hole wins over a `failNextDial` for the same address, which then waits.
+pub fn blackHole(simulator: *Simulator, address: *const types.Address) void {
+    assert(simulator.black_holes_len < aimed_faults_max);
+    assert(!simulator.blackHoled(address));
+    simulator.black_holes[simulator.black_holes_len] = .of(address);
+    simulator.black_holes_len += 1;
+}
+
+/// The next socket-option call (`setNodelay`, `setLingerRst`) fails with
+/// `code`, on whichever socket makes it; several queue in order.
+pub fn failNextSetOption(simulator: *Simulator, code: Errno) void {
+    assert(simulator.set_option_faults_len < aimed_faults_max);
+    assert(code != .canceled);
+    simulator.set_option_faults[simulator.set_option_faults_len] = code;
+    simulator.set_option_faults_len += 1;
+}
+
+/// The next receive or send on `socket` fails with `code` as soon as it is
+/// armed, data or not; the connection is untouched. Closing the socket
+/// discards an unconsumed fault with it. One at a time per socket.
+pub fn failNextTransfer(simulator: *Simulator, socket: types.Socket, code: Errno) void {
+    const index = streamIndex(socket);
+    assert(simulator.streams[index].open);
+    assert(simulator.streams[index].fault == null);
+    assert(code != .canceled);
+    simulator.streams[index].fault = code;
+    simulator.pumpStream(index);
+}
+
+fn blackHoled(simulator: *const Simulator, address: *const types.Address) bool {
+    assert(simulator.black_holes_len <= aimed_faults_max);
+    for (simulator.black_holes[0..simulator.black_holes_len]) |*destination| {
+        if (destination.matches(address)) return true;
+    }
+    return false;
+}
+
+fn takeDialFault(simulator: *Simulator, address: *const types.Address) ?Errno {
+    assert(simulator.dial_faults_len <= aimed_faults_max);
+    const faults = simulator.dial_faults[0..simulator.dial_faults_len];
+    for (faults, 0..) |*fault, index| {
+        if (!fault.destination.matches(address)) continue;
+        const code = fault.code;
+        // Shift the rest down: the next for this destination is the next injected.
+        std.mem.copyForwards(DialFault, faults[index .. faults.len - 1], faults[index + 1 ..]);
+        simulator.dial_faults_len -= 1;
+        return code;
+    }
+    return null;
+}
+
+fn takeSetOptionFault(simulator: *Simulator) types.SetOptionError!void {
+    assert(simulator.set_option_faults_len <= aimed_faults_max);
+    if (simulator.set_option_faults_len == 0) return;
+    const faults = simulator.set_option_faults[0..simulator.set_option_faults_len];
+    const code = faults[0];
+    std.mem.copyForwards(Errno, faults[0 .. faults.len - 1], faults[1..]);
+    simulator.set_option_faults_len -= 1;
+    simulator.sync_errno = @backingInt(code);
+    return error.Unexpected;
 }
 
 /// xoshiro256**, seeded through SplitMix64: written out here rather than
