@@ -346,6 +346,10 @@ Linux and run in a container — on io_uring.
   completions arrive through signalled task work — a ring no gate
   measures — and 6.1 is the baseline the report and CLAUDE.md set.
 - **The benchmark guard needs two conditions.** A regression is a median
-  worse by more than twice the larger run-to-run spread *and* every
+  worse by more than twice the baseline's run-to-run spread *and* every
   candidate run slower than every baseline run: a spread estimated from a
-  handful of runs alone failed identical code.
+  handful of runs alone failed identical code. The bar is the baseline's
+  spread only, so a candidate that adds jitter cannot widen its own
+  threshold; the ordering condition bounds a false failure at 1 in
+  C(2n, n). On the bench host this rule raised no flag in A/A at five and
+  nine runs (#1).

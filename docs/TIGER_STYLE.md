@@ -216,9 +216,10 @@ original.
 - **Wall-clock performance is compared A/B, never against a remembered
   number.** `zig build bench -- --compare <ref>` builds the baseline and the
   candidate, runs them interleaved on the same Linux host, and fails a
-  scenario when its median is worse by more than twice the larger
-  run-to-run spread either build showed and every candidate run is slower
-  than every baseline run. Bands from different hosts or kernels are never
+  scenario when its median is worse by more than twice the baseline's
+  run-to-run spread and every candidate run is slower than every baseline
+  run. Only the baseline's spread sets the bar: a candidate's own jitter
+  never raises it. Bands from different hosts or kernels are never
   compared.
 - **A regression lands only on purpose.** A slice that trades speed for
   safety says so in its commit message, with the A/B numbers, the host and

@@ -86,10 +86,12 @@ its gates`); the initial commit holds documents only.
   `<ref>` and the working tree with ReleaseSafe, the configuration zoxy ships,
   and runs them interleaved on the same host (`--runs N`, five by default).
   A scenario regresses when two things hold at once: the candidate's median
-  is worse by more than twice the larger run-to-run spread either build
-  showed in that session, and every candidate run is slower than every
-  baseline run (1 chance in 252 at five runs under no real change). Bands
-  from different hosts or kernels are never compared.
+  is worse by more than twice the baseline's run-to-run spread in that
+  session, and every candidate run is slower than every baseline run
+  (1 chance in 252 at five runs under no real change). Only the
+  baseline's spread sets the bar, so a candidate cannot raise its own by
+  being noisy; the second condition is what keeps identical code from
+  failing. Bands from different hosts or kernels are never compared.
 - **When it is required:** for every slice that touches a hot path — the
   tick, submission and delivery, timers, cancels, the io_uring backend, or
   any type a consumer embeds per slot — and for every commit that is to
