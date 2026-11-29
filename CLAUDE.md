@@ -36,8 +36,7 @@ kqueue, and over io_uring on both architectures. Not yet done:
   its latency thresholds are 15–125%, as noisy as the rows that never
   touch zoxy, and its overload row is fixed by the admission ratio
   (5,003 req/s on both), not by the loop. What is left is rebasing
-  `zev-adapter` onto zoxy `main` and its PR; zev's own scenarios have no
-  libxev twin yet (#4);
+  `zev-adapter` onto zoxy `main` and its PR;
 - making zoxy-io/zev public: zoxy's `zev-adapter` branch pins zev by
   content hash at 3102a73, and a machine without access to the private
   repository cannot fetch it (only `-Dio-backend=zev` builds ask);
@@ -116,8 +115,14 @@ its gates`); the initial commit holds documents only.
   - an accept burst of 500;
   - provided-buffer head receives on 1,000 connections, a tenth speaking.
 
-  Running the libxev fork through the same scenarios, as a reference point,
-  is still to do.
+  Their libxev twins live in zoxy, which pins the fork, so zev keeps no
+  dependency (#4): `bench/micro/libxev_scenarios.zig`, built by zoxy's
+  `bench-micro` on Linux, mirrors these scenarios as of befddb1; a change
+  to one here needs the same change there. Interleaved and pinned on the
+  bench host, they are level within a few percent except timer churn,
+  where libxev's kernel timeout removals cost about 495× zev's userspace
+  timers, and echo_1, where libxev led by 3–4% in two sessions (#4). A
+  reference point, not a gate.
 - **A regression lands only on purpose**: the commit says why, carries the
   A/B numbers with host and kernel, and updates the cost table.
 - zoxy's own benchmark (zrk against an nginx origin) stays the end-to-end
