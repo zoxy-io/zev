@@ -215,6 +215,10 @@ const Stream = struct {
     send_op: ?*OpState = null,
     /// Ops armed on this socket, pending or scheduled.
     armed: u8 = 0,
+    /// Of those, the ones stranded (`strandPending`, `strandNext`): armed
+    /// for good, so a close under one is the caller's bug, which the close
+    /// check catches; only `abandon` lets them go.
+    stranded: u8 = 0,
 };
 
 const ListenerEntry = struct {
@@ -250,6 +254,8 @@ const UdpEntry = struct {
     recv_head: ?*OpState = null,
     recv_tail: ?*OpState = null,
     armed: u32 = 0,
+    /// Of those, the ones stranded, as a stream's.
+    stranded: u32 = 0,
 
     /// Take a receive off the waiting queue, wherever it is in it.
     fn unlinkReceive(entry: *UdpEntry, state: *OpState) void {
@@ -519,8 +525,11 @@ pub fn submit(simulator: *Simulator, user_data: u64, state: *OpState, operation:
     assert(state.status == .idle);
     state.* = .{ .user_data = user_data, .operation = operation.*, .status = .pending };
     if (simulator.takeStrandNext(StrandKind.of(operation.*))) {
-        // The backend took it and will never deliver it: nothing is attached.
+        // The backend took it and will never deliver it: nothing is
+        // attached, but it counts against its socket as an armed op does.
+        simulator.countArmed(state);
         state.status = .stranded;
+        simulator.markStranded(state);
         return;
     }
     switch (operation.*) {
@@ -1826,8 +1835,11 @@ fn takeSetOptionFault(simulator: *Simulator) types.SetOptionError!void {
 // else here produces, since everything else completes. A stranded op stays
 // armed in the generic layer forever, so its owner never drains, and a
 // cancel of it lands having found nothing, as io_uring's does for an op it
-// lost. It no longer counts against its socket, which may close: it can
-// never complete against whatever reuses the slot. A stranded accept or
+// lost. It still counts against its socket, as the kernel's would still
+// hold the file: closing the socket under it is the caller's bug, the one
+// a backstop exists to keep from turning into a slot reused under a live
+// op, and the close check catches it. A harness tidying its own peers lets
+// them go (`abandon`). A stranded accept or
 // dial whose completion was already queued holds a connection no one will
 // ever close, as a lost one would; it counts against `sockets_max` for the
 // rest of the run. A buffer-select receive's likewise keeps its provided
@@ -1918,7 +1930,11 @@ pub fn abandon(simulator: *Simulator, socket: types.Socket) u32 {
     if (stream.recv_op) |state| stranded += simulator.sweepOne(state, true);
     if (stream.send_op) |state| stranded += simulator.sweepOne(state, true);
     stranded += simulator.strandQueuedOn(index);
-    assert(stream.armed == 0);
+    // Every op left on it is stranded now, this call's and earlier ones':
+    // they go with the socket.
+    assert(stream.stranded == stream.armed);
+    stream.armed = 0;
+    stream.stranded = 0;
     simulator.close(socket);
     return stranded;
 }
@@ -1974,8 +1990,8 @@ fn strandQueuedOn(simulator: *Simulator, index: u16) u32 {
             continue;
         }
         simulator.events.remove(event);
-        simulator.release(event.op.?);
         event.op.?.status = .stranded;
+        simulator.markStranded(event.op.?);
         simulator.freeEvent(event);
         stranded += 1;
         position = 0;
@@ -2031,8 +2047,8 @@ fn strandQueued(simulator: *Simulator, kind: StrandKind) u32 {
         assert(event.heap_index == heap_module.index_none);
         index = 0;
         if (event.op) |state| {
-            simulator.release(state);
             state.status = .stranded;
+            simulator.markStranded(state);
         }
         simulator.freeEvent(event);
         stranded += 1;
@@ -2092,9 +2108,40 @@ fn sweepOne(simulator: *Simulator, state: *OpState, comptime strand: bool) u32 {
     assert(state.status == .pending);
     if (!strand) return 1;
     simulator.detach(state);
-    simulator.unarm(state);
     state.status = .stranded;
+    simulator.markStranded(state);
     return 1;
+}
+
+/// A stranded op's socket counts it among its stranded ones: still armed.
+fn markStranded(simulator: *Simulator, state: *OpState) void {
+    assert(state.status == .stranded);
+    switch (state.operation) {
+        .recv, .recv_select, .send => {
+            const stream = &simulator.streams[streamIndex(streamSocketOf(&state.operation))];
+            stream.stranded += 1;
+            assert(stream.stranded <= stream.armed);
+        },
+        .recv_from => |args| simulator.udpStranded(args.socket),
+        .send_to => |args| simulator.udpStranded(args.socket),
+        else => {},
+    }
+}
+
+fn udpStranded(simulator: *Simulator, socket: types.UdpSocket) void {
+    const entry = &simulator.udp[udpIndex(socket)];
+    entry.stranded += 1;
+    assert(entry.stranded <= entry.armed);
+}
+
+/// What `submit` would have counted against the op's socket.
+fn countArmed(simulator: *Simulator, state: *OpState) void {
+    switch (state.operation) {
+        .recv, .recv_select, .send => simulator.streams[streamIndex(streamSocketOf(&state.operation))].armed += 1,
+        .recv_from => |args| simulator.udp[udpIndex(args.socket)].armed += 1,
+        .send_to => |args| simulator.udp[udpIndex(args.socket)].armed += 1,
+        else => {},
+    }
 }
 
 /// A dial that waits on nothing: on the hung list, where a cancel or a

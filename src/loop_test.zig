@@ -897,8 +897,12 @@ test "loop: a stranded waiting op never delivers, and its cancel lands having fo
     try testing.expect(aimed.received == null);
     try testing.expectEqual(@as(u32, 0), loop.cancels_in_flight);
     try testing.expectEqual(@as(u32, 1), loop.ops_in_flight);
-    // It no longer counts against its socket, which closes.
-    loop.closeSocket(server);
+    // It still counts against its socket, so closing that is the caller's
+    // bug the close check catches; a harness lets it go with the socket.
+    const stream = &loop.backend.streams[@intCast(@backingInt(server))];
+    try testing.expectEqual(@as(u8, 1), stream.armed);
+    try testing.expectEqual(@as(u8, 1), stream.stranded);
+    try testing.expectEqual(@as(u32, 0), loop.backend.abandon(server));
     loop.closeSocket(client);
 }
 

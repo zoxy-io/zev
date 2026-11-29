@@ -231,8 +231,12 @@ whether there is one to take. Cancels are a kind of their own: a stranded
 cancel never lands and never reaches its target, which completes on its
 own. A stranded op stays armed in the generic layer for good, so its owner
 never drains, and a cancel of it lands having found nothing, as io_uring's
-does for an op it lost. It no longer counts against its socket, which may
-close. A run left with only stranded ops reports `Deadlock` once no timer
+does for an op it lost. It still counts against its socket, as the
+kernel's would still hold the file: closing the socket under it is the
+caller's bug, the slot a backstop must not release under a live op, and
+the close check catches it. A harness tidying its own peers at teardown
+lets theirs go with `abandon`, and the dials or accepts still owed when
+its loop stopped with `abandonQueuedSockets`. A run left with only stranded ops reports `Deadlock` once no timer
 is armed: until then the caller's watchdog can still fire. Timers are the
 generic layer's and never reach the backend, so a strand cannot take one.
 `zig build sim` strands one kind on one seed in eight and checks that each
