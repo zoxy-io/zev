@@ -317,7 +317,15 @@ Linux and run in a container — on io_uring.
   completion of its own. That costs one CQE per cancel — cancels are rare —
   and buys exact accounting: `cancels_in_flight` is decremented by an
   observed completion, so the completion-queue bound is a count, not an
-  argument about which cancels the kernel suppressed.
+  argument about which cancels the kernel suppressed. The flag was
+  measured (#8): with it set, and a cancel's entry released when its
+  target delivers `Canceled`, the cancel storm at 1,000 connections moved
+  by +0.7% against a 3.5% threshold on the bench host, nothing else
+  moving. A suppressed CQE is lost next to the cost of cancelling the
+  target. The release rule would also need a proof, not checked against
+  the kernel, that no target ends `Canceled` after its cancel answered
+  `EALREADY` (io-wq work that is already running), or one completion
+  would be released twice.
 - **Socket calls are in the contract.** The report placed listen, bind and
   socket options in a caller-owned platform interface. They are in zev
   because the simulator's virtual network needs them and the conformance
