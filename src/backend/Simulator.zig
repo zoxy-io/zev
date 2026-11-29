@@ -1830,7 +1830,8 @@ fn takeSetOptionFault(simulator: *Simulator) types.SetOptionError!void {
 // never complete against whatever reuses the slot. A stranded accept or
 // dial whose completion was already queued holds a connection no one will
 // ever close, as a lost one would; it counts against `sockets_max` for the
-// rest of the run. Like an aimed fault, a strand draws nothing.
+// rest of the run. A buffer-select receive's likewise keeps its provided
+// buffer. Like an aimed fault, a strand draws nothing.
 
 /// What a strand takes: an op of one of zev's kinds, or a cancel.
 pub const StrandKind = enum(u8) {
@@ -1895,6 +1896,65 @@ pub fn hasPending(simulator: *Simulator, kind: StrandKind) bool {
         if (eventKind(event) == kind) return true;
     }
     return simulator.sweepWaiting(kind, false) != 0;
+}
+
+/// Close a socket a harness is done with whatever it has armed: each op on
+/// it is stranded (it never delivers), then the socket closes. A test's
+/// own peers at teardown, whose ops nobody will wait for; never what is
+/// under test, whose closes the usual check holds to nothing armed. On the
+/// kernel, closing the fd would not end such an op: io_uring takes its own
+/// reference to the file when it issues the op (`io_file_get_normal`, read
+/// in the kernel's source, not documented), so the op would complete later,
+/// against a socket its caller believes gone — the bug the close check
+/// catches. A buffer-select receive whose completion was queued keeps the
+/// provided buffer it took, as a lost completion would. Returns how many
+/// ops it stranded.
+pub fn abandon(simulator: *Simulator, socket: types.Socket) u32 {
+    const index = streamIndex(socket);
+    assert(index < simulator.streams.len);
+    const stream = &simulator.streams[index];
+    assert(stream.open);
+    var stranded: u32 = 0;
+    if (stream.recv_op) |state| stranded += simulator.sweepOne(state, true);
+    if (stream.send_op) |state| stranded += simulator.sweepOne(state, true);
+    stranded += simulator.strandQueuedOn(index);
+    assert(stream.armed == 0);
+    simulator.close(socket);
+    return stranded;
+}
+
+/// Strand the queued completions of ops on stream `index`.
+fn strandQueuedOn(simulator: *Simulator, index: u16) u32 {
+    assert(index < simulator.streams.len);
+    var stranded: u32 = 0;
+    var position: u32 = 0;
+    // A removal re-sifts the heap, as in `strandQueued`, so each one sends
+    // the scan back to the start: bounded by the heap's size, squared.
+    while (position < simulator.events.count) {
+        const event = simulator.events.nodes[position];
+        if (eventStream(event) != index) {
+            position += 1;
+            continue;
+        }
+        simulator.events.remove(event);
+        simulator.release(event.op.?);
+        event.op.?.status = .stranded;
+        simulator.freeEvent(event);
+        stranded += 1;
+        position = 0;
+    }
+    assert(stranded <= simulator.event_pool.len);
+    return stranded;
+}
+
+/// The stream a queued completion's op is on, if it is a stream transfer.
+fn eventStream(event: *const Event) ?u16 {
+    const state = event.op orelse return null;
+    assert(state.status == .scheduled);
+    return switch (state.operation) {
+        .recv, .recv_select, .send => streamIndex(streamSocketOf(&state.operation)),
+        else => null,
+    };
 }
 
 fn takeStrandNext(simulator: *Simulator, kind: StrandKind) bool {

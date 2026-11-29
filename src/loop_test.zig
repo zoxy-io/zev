@@ -1127,3 +1127,59 @@ test "loop: a dial under certain pressure fails with the errno the faults name" 
     try testing.expectError(error.Unexpected, aimed.connected.?.value);
     try testing.expectEqual(types.ErrorClass.address_unavailable, Io.errorClass(aimed.connected.?.errno));
 }
+
+test "loop: abandoning a socket strands what is armed on it, queued or waiting, and closes it" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var faults = Simulator.Faults.none;
+    faults.delay_ns_max = std.time.ns_per_ms;
+    var loop: Io = undefined;
+    const listener = try initStranding(&loop, &arena, faults);
+    const address: types.Address = .{ .ip = loop.listenerAddress(listener) };
+    var aimed: Aimed = .{};
+    try aimed.connectPair(&loop, &address, listener);
+    const client = try aimed.connected.?.value;
+    const server = try aimed.accepted.?.value;
+    // A receive waiting on nothing, and a send whose completion is queued.
+    loop.recv(Aimed, .recv, &aimed, server, &aimed.buffer, Aimed.onRecv);
+    loop.send(Aimed, .send, &aimed, server, "queued", Aimed.onSend);
+    try loop.tick(.nowait);
+    try testing.expectEqual(@as(u32, 2), loop.backend.abandon(server));
+    try testing.expectEqual(@as(u32, 1), loop.backend.openSockets());
+    try testing.expectError(error.Deadlock, loop.run());
+    try testing.expect(aimed.received == null);
+    try testing.expect(aimed.sent == null);
+
+    // A buffer-select receive, waiting and then with its completion queued:
+    // the queued one keeps the buffer it took.
+    var second: Aimed = .{};
+    // The stranded ops above are armed for good: every run now ends in
+    // Deadlock, once what can deliver has.
+    second.connectPair(&loop, &address, listener) catch |err| switch (err) {
+        error.Deadlock => {},
+        else => return err,
+    };
+    const dialler = try second.connected.?.value;
+    const taker = try second.accepted.?.value;
+    loop.recvSelect(Aimed, .recv, &second, taker, Aimed.onSelect);
+    try loop.tick(.nowait);
+    try testing.expectEqual(@as(u32, 1), loop.backend.abandon(taker));
+    var third: Aimed = .{};
+    // The stranded ops above are armed for good: every run now ends in
+    // Deadlock, once what can deliver has.
+    third.connectPair(&loop, &address, listener) catch |err| switch (err) {
+        error.Deadlock => {},
+        else => return err,
+    };
+    const writer = try third.connected.?.value;
+    const reader = try third.accepted.?.value;
+    const free = loop.backend.buffer_free_len;
+    loop.send(Aimed, .send, &third, writer, "x", Aimed.onSend);
+    loop.recvSelect(Aimed, .recv, &third, reader, Aimed.onSelect);
+    try testing.expectEqual(free - 1, loop.backend.buffer_free_len);
+    try testing.expectEqual(@as(u32, 1), loop.backend.abandon(reader));
+    try testing.expectEqual(free - 1, loop.backend.buffer_free_len);
+    try testing.expect(second.selected == null and third.selected == null);
+    loop.closeSocket(client);
+    loop.closeSocket(dialler);
+}
