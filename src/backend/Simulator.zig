@@ -1652,6 +1652,15 @@ pub fn openSockets(simulator: *const Simulator) u32 {
     return count;
 }
 
+/// Open datagram sockets, the same check for those.
+pub fn openUdpSockets(simulator: *const Simulator) u32 {
+    assert(simulator.udp.len == simulator.options.udp_sockets_max);
+    var count: u32 = 0;
+    for (simulator.udp) |entry| count += @intFromBool(entry.open);
+    assert(count <= simulator.udp.len);
+    return count;
+}
+
 // --- Aimed faults ----------------------------------------------------------
 //
 // A test aims one of these at the next operation of a kind, where the odds

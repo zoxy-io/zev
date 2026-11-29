@@ -474,6 +474,7 @@ test "loop: with no faults the simulator draws nothing for datagrams" {
     try loop.run();
     try testing.expectEqualStrings("plain", try receiver.bytes(0));
     try testing.expectEqualSlices(u64, &before, &loop.backend.prng.state);
+    try testing.expectEqual(@as(u32, 2), loop.backend.openUdpSockets());
 }
 
 /// One receive at a time, re-armed until `order` is full: the first octet
