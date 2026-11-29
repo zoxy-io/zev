@@ -22,25 +22,21 @@ The library, its three backends and every gate below exist and pass;
 io_uring is exercised against a real kernel on both architectures:
 aarch64 through `-Dlinux-docker`, and x86_64 natively (Linux 7.2.15,
 Intel Core Ultra 7 258V), where `zig build ci`, 4,096 simulator seeds and
-every bench scenario pass and the size guards hold. zoxy's adapter onto
-zev — the report's first adoption step — is `src/io/ZevIo.zig` on zoxy's
-`zev-adapter` branch, selected by `-Dio-backend=zev`; zoxy's contract
-scenarios and its live gate (`smoke` and `smoke-release`) pass on it over
-kqueue, and over io_uring on both architectures. zoxy-io/zev is public
-since 2026-11-29 (#9), so a `-Dio-backend=zev` build fetches the pin
-anonymously, CI included, with no seeding. Not yet done:
+every bench scenario pass and the size guards hold. zoxy-io/zev is
+public since 2026-11-29 (#9), so zoxy fetches its pin anonymously, CI
+included.
 
-- merging the adapter. The A/B it exists for ran on the bench host (#2):
-  zoxy's benchmark (`bench/run.zig`, ReleaseSafe, five ABBA rounds of
-  10 s per band) found no zoxy band where zev regresses under the
-  guard's rule, every drain clean, and zev's memory budget 74 KiB
-  (0.03%) larger. The run rules out a large regression, not a small one:
-  its latency thresholds are 15–125%, as noisy as the rows that never
-  touch zoxy, and its overload row is fixed by the admission ratio
-  (5,003 req/s on both), not by the loop. Its PR, zoxy-io/zoxy#507, now
-  also makes zev zoxy's only backend and retires the libxev fork (its
-  pin, `XevIo`, the epoll build); what is left is its review and merge.
-  zoxy on zev refuses kernels older than 6.1, as zev does.
+zoxy runs on zev. zoxy-io/zoxy#507, merged on 2026-11-29, made its
+adapter (`src/io/ZevIo.zig`) zoxy's only backend and retired the libxev
+fork: its pin, `XevIo`, the epoll build. zoxy's contract scenarios, its
+live gate (`smoke`, `smoke-release`), h2spec and h3spec pass on it over
+io_uring, and over kqueue on macOS. The A/B it rests on (#2) found no
+zoxy band where zev regresses — it rules out a large regression, not a
+small one — and zoxy on zev refuses kernels older than 6.1, as zev does.
+
+Next is zoxy's simulator: zoxy-io/zoxy#509 retires its own `SimIo` by
+running the simulation on zev's, which first grows what zoxy's harness
+uses (#10–#14).
 
 The performance review's first A/B measurements are done (#5–#8): several
 accepts armed per listener or multishot accept, `RECVSEND_POLL_FIRST` on
