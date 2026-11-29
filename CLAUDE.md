@@ -37,8 +37,8 @@ anonymously, CI included, with no seeding. Not yet done:
   (0.03%) larger. The run rules out a large regression, not a small one:
   its latency thresholds are 15–125%, as noisy as the rows that never
   touch zoxy, and its overload row is fixed by the admission ratio
-  (5,003 req/s on both), not by the loop. What is left is rebasing
-  `zev-adapter` onto zoxy `main` and its PR.
+  (5,003 req/s on both), not by the loop. What is left is the review and
+  merge of its PR, zoxy-io/zoxy#507 (the branch sits on zoxy `main`).
 
 The performance review's first A/B measurements are done (#5–#8): several
 accepts armed per listener or multishot accept, `RECVSEND_POLL_FIRST` on
@@ -119,8 +119,9 @@ its gates`); the initial commit holds documents only.
   - provided-buffer head receives on 1,000 connections, a tenth speaking.
 
   Their libxev twins live in zoxy, which pins the fork, so zev keeps no
-  dependency (#4): `bench/micro/libxev_scenarios.zig`, built by zoxy's
-  `bench-micro` on Linux, mirrors these scenarios as of befddb1; a change
+  dependency (#4): `bench/micro/libxev_scenarios.zig` (zoxy-io/zoxy#508
+  until it merges), built by zoxy's `bench-micro` on Linux, mirrors these
+  scenarios as of befddb1; a change
   to one here needs the same change there. Interleaved and pinned on the
   bench host, they are level within a few percent except timer churn,
   where libxev's kernel timeout removals cost about 495× zev's userspace
