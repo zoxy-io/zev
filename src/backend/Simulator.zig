@@ -410,6 +410,31 @@ pub fn init(simulator: *Simulator, allocator: std.mem.Allocator, config: contrac
     try simulator.initTables(allocator, config);
 }
 
+/// The byte region every buffer is carved from, allocated without the fill
+/// a safe build's `Allocator.alloc` writes over all of it (0xaa), and freed
+/// without the one `free` writes. At the sizes zoxy's sweep asks for that
+/// is about 20 MiB an init, two inits a seed, and it was the largest part
+/// of what a seed cost (28% of a ReleaseSafe sweep, by perf). Every byte
+/// is written before it is read: inboxes, slabs, files and buffers are
+/// read only up to the length written. What this trades away is the fill's
+/// deterministic catch of a read past that length; such a read now sees
+/// recycled bytes, which usually differ between a seed's two runs and fail
+/// the replay check, but need not.
+fn allocUnfilled(allocator: std.mem.Allocator, len: usize) error{OutOfMemory}![]u8 {
+    // The vtable takes no empty allocation; `alloc` answers one itself.
+    if (len == 0) return &.{};
+    const bytes = allocator.rawAlloc(len, .@"1", @returnAddress()) orelse return error.OutOfMemory;
+    const memory = bytes[0..len];
+    assert(memory.len == len);
+    return memory;
+}
+
+fn freeUnfilled(allocator: std.mem.Allocator, memory: []u8) void {
+    if (memory.len == 0) return;
+    assert(memory.len >= 1);
+    allocator.rawFree(memory, .@"1", @returnAddress());
+}
+
 fn initTables(simulator: *Simulator, allocator: std.mem.Allocator, config: contract.Config(Options)) InitError!void {
     assert(config.backend.listeners_max >= 1 or config.backend.sockets_max >= 2);
     const options = config.backend;
@@ -418,8 +443,8 @@ fn initTables(simulator: *Simulator, allocator: std.mem.Allocator, config: contr
     const file_bytes = @as(usize, options.files_max) * options.file_bytes_max;
     const group_bytes = @as(usize, config.buffer_count) * config.buffer_bytes;
     // The network holds as many datagrams as the receive queues: `udp_bytes` again.
-    simulator.memory = try allocator.alloc(u8, stream_bytes + 2 * udp_bytes + file_bytes + group_bytes);
-    errdefer allocator.free(simulator.memory);
+    simulator.memory = try allocUnfilled(allocator, stream_bytes + 2 * udp_bytes + file_bytes + group_bytes);
+    errdefer freeUnfilled(allocator, simulator.memory);
     var rest = simulator.memory;
 
     const flights_max = @as(usize, options.udp_sockets_max) * options.datagrams_max;
@@ -482,7 +507,7 @@ pub fn deinit(simulator: *Simulator, allocator: std.mem.Allocator) void {
     allocator.free(simulator.streams);
     allocator.free(simulator.flight_slots);
     allocator.free(simulator.flight_pool);
-    allocator.free(simulator.memory);
+    freeUnfilled(allocator, simulator.memory);
     allocator.free(simulator.event_slots);
     allocator.free(simulator.event_pool);
     simulator.* = undefined;
