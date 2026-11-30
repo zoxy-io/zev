@@ -95,6 +95,10 @@ pub const Faults = struct {
     /// A send is NAT-rebound: from it on, its socket's datagrams carry a
     /// new source port, for good, and replies to that port still arrive.
     rebind_ppm: u32,
+    /// A datagram arrives from source port 0, as a spoofed or broken
+    /// sender's can: Linux delivers it (`__udp4_lib_rcv` checks no source
+    /// port), and no reply can go to it, since `sendTo` asserts a port.
+    zero_source_ppm: u32,
 
     /// No faults and no delay: the order a cost scenario counts in.
     pub const none: Faults = .{
@@ -115,6 +119,7 @@ pub const Faults = struct {
         .duplicate_ppm = 0,
         .corrupt_ppm = 0,
         .rebind_ppm = 0,
+        .zero_source_ppm = 0,
     };
 };
 
@@ -1194,15 +1199,19 @@ fn deliverDatagram(simulator: *Simulator, from: types.IpAddress, to: types.IpAdd
             .mask = @intCast(1 + simulator.prng.below(255)),
         };
     }
+    // Decided once too: both copies come from the same claimed source.
+    var sender = from;
+    if (simulator.chance(faults.zero_source_ppm)) sender.setPort(0);
+    assert(sender.getPort() == 0 or sender.eql(&from));
     const copies: u8 = if (simulator.chance(faults.duplicate_ppm)) 2 else 1;
     assert(copies >= 1 and copies <= 2);
     // Each copy its own way across the network.
     for (0..copies) |_| {
         if (faults.datagram_delay_ns_max == 0) {
-            simulator.landDatagram(from, to, bytes, corruption);
+            simulator.landDatagram(sender, to, bytes, corruption);
         } else {
             const delay = simulator.prng.below(faults.datagram_delay_ns_max + 1);
-            simulator.launchDatagram(from, to, bytes, corruption, delay);
+            simulator.launchDatagram(sender, to, bytes, corruption, delay);
         }
     }
 }

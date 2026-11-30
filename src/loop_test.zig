@@ -430,6 +430,28 @@ test "loop: the simulator delivers a corrupt datagram with exactly one octet cha
     try testing.expectEqual(@as(u32, 1), differing);
 }
 
+test "loop: a datagram can arrive from source port 0" {
+    var faults = Simulator.Faults.none;
+    faults.zero_source_ppm = 1_000_000;
+    var loop: Io = undefined;
+    try loop.init(testing.allocator, options(7, faults));
+    defer loop.deinit(testing.allocator);
+    const server = try loop.udpBind(&loopback.ip);
+    defer loop.closeUdp(server);
+    const client = try loop.udpBind(&loopback.ip);
+    defer loop.closeUdp(client);
+    var at_server: Receiver = .{};
+    at_server.arm(&loop, server, 1);
+    var datagrams: Datagrams = .{};
+    const server_address = loop.udpAddress(server);
+    loop.sendTo(Datagrams, .transmit, &datagrams, client, "spoofed", 0, &server_address, Datagrams.onTransmit);
+    try loop.run();
+    try testing.expectEqualStrings("spoofed", try at_server.bytes(0));
+    const seen = (try at_server.got[0].?.value).peer;
+    try testing.expectEqual(@as(u16, 0), seen.getPort());
+    try testing.expect(loop.udpAddress(client).getPort() != 0);
+}
+
 test "loop: a NAT-rebound sender arrives from a new port, and a reply to it still arrives" {
     var faults = Simulator.Faults.none;
     faults.rebind_ppm = 1_000_000;

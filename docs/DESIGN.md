@@ -189,11 +189,12 @@ a virtual clock that jumps to the next event, and a seeded adversary:
 - dials refused, or black-holed until cancelled (also a full backlog);
 - datagrams, each segment of a segmented send on its own: dropped,
   duplicated (each copy its own receive), corrupted (one octet changed,
-  the same in both copies), or held in flight by a uniform draw, which
-  reorders them. In flight a datagram is the network's: it lands on
-  whichever socket holds its address when it arrives, if any, and one
-  sent while the network holds as many as all receive queues together is
-  lost;
+  the same in both copies), sent from source port 0 (which Linux
+  delivers, and which no reply can go to), or held in flight by a uniform
+  draw, which reorders them. In flight a datagram is the network's: it
+  lands on whichever socket holds its address when it arrives, if any,
+  and one sent while the network holds as many as all receive queues
+  together is lost;
 - NAT rebinds: a send from which on its socket's datagrams carry a new
   source port, for good, while replies to that port still arrive (and,
   kinder than a NAT, so do those to the bound one, the only address a

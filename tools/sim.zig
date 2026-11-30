@@ -143,6 +143,7 @@ fn faultsFor(draw: *Simulator.Prng) Simulator.Faults {
         .duplicate_ppm = 0,
         .corrupt_ppm = 0,
         .rebind_ppm = 0,
+        .zero_source_ppm = 0,
         // Drawn last, so the knobs before them keep each seed's values.
         .pressure_ppm = @intCast(draw.below(2_000)),
         .dial_pressure_ppm = @intCast(draw.below(20_000)),
