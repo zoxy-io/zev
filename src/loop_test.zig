@@ -307,10 +307,21 @@ test "loop: a refused segmented send is Unsupported, and a full file an error" {
     const peer = loop.udpAddress(socket);
     var datagrams: Datagrams = .{};
 
-    loop.sendTo(Datagrams, .transmit, &datagrams, socket, "aaaabbbb", 4, &peer, Datagrams.onTransmit);
-    try loop.run();
-    try testing.expectError(error.Unsupported, datagrams.sent.?.value);
-    try testing.expectEqual(types.ErrorClass.io, Io.errorClass(datagrams.sent.?.errno));
+    // Both of Linux's refusals, the device's (EIO) and the path's (EINVAL),
+    // stop segmenting; the simulator draws one for each refused send.
+    var refusals: [2]bool = .{ false, false };
+    var attempt: u8 = 0;
+    while (attempt < 32 and !(refusals[0] and refusals[1])) : (attempt += 1) {
+        loop.sendTo(Datagrams, .transmit, &datagrams, socket, "aaaabbbb", 4, &peer, Datagrams.onTransmit);
+        try loop.run();
+        try testing.expectError(error.Unsupported, datagrams.sent.?.value);
+        switch (Io.errorClass(datagrams.sent.?.errno)) {
+            .io => refusals[0] = true,
+            .invalid => refusals[1] = true,
+            else => return error.TestUnexpectedResult,
+        }
+    }
+    try testing.expect(refusals[0] and refusals[1]);
     // Unsegmented, the device has nothing to refuse.
     loop.sendTo(Datagrams, .transmit, &datagrams, socket, "aaaa", 0, &peer, Datagrams.onTransmit);
     try loop.run();
@@ -733,7 +744,7 @@ test "loop: aimed option faults fail the next option calls in order, then none" 
     try testing.expectError(error.Unexpected, loop.setNodelay(client));
     try testing.expectEqual(types.ErrorClass.out_of_memory, Io.errorClass(loop.lastErrno()));
     try testing.expectError(error.Unexpected, loop.setLingerRst(server));
-    try testing.expectEqual(types.ErrorClass.other, Io.errorClass(loop.lastErrno()));
+    try testing.expectEqual(types.ErrorClass.invalid, Io.errorClass(loop.lastErrno()));
     // The failed call set nothing: the server closes gracefully, no reset.
     try testing.expect(!loop.backend.streams[@intCast(@backingInt(server))].linger_rst);
     try loop.setNodelay(client);

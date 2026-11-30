@@ -147,6 +147,7 @@ pub fn errorClass(errno: u16) types.ErrorClass {
         .ADDRINUSE => .address_in_use,
         .ACCES, .PERM => .access_denied,
         .OPNOTSUPP => .unsupported,
+        .INVAL => .invalid,
         .IO => .io,
         else => .other,
     };

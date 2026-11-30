@@ -79,6 +79,10 @@ pub const ErrorClass = enum(u8) {
     access_denied,
     unsupported,
     io,
+    /// The kernel refused the call's arguments (EINVAL). A segmented
+    /// datagram send acts on it: Linux's answer to a segment the path
+    /// cannot carry. Anywhere else it is a failure like `other`.
+    invalid,
     other,
 };
 

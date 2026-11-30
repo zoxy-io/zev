@@ -199,7 +199,8 @@ a virtual clock that jumps to the next event, and a seeded adversary:
   kinder than a NAT, so do those to the bound one, the only address a
   simulated peer knows);
 - accepts that find the fd table full (the connection stays queued),
-  dials with no route, and segmented sends the device refuses;
+  dials with no route, and segmented sends the device or the path
+  refuses (EIO or EINVAL);
 - writes and datagram sends that wait one reap, so a cancel can beat them
   as it can a queued kernel op, and a full file that fails rather than
   writing zero bytes;

@@ -45,7 +45,7 @@ pub const Errno = enum(u16) {
     name_too_long = 13,
     /// EADDRNOTAVAIL: the ephemeral port range is exhausted.
     address_unavailable = 14,
-    /// EINVAL: a failure in no class worth acting on differently.
+    /// EINVAL: refused arguments, which only a segmented send acts on.
     invalid = 15,
 };
 
@@ -85,7 +85,8 @@ pub const Faults = struct {
     fd_limit_ppm: u32,
     /// A dial finds no route (EHOSTUNREACH).
     unreachable_ppm: u32,
-    /// A segmented datagram send is refused by the device (EIO).
+    /// A segmented datagram send is refused, by the device (EIO) or by a
+    /// path too narrow for its segments (EINVAL), each half the time.
     gso_refused_ppm: u32,
     /// A datagram arrives twice, each copy its own receive.
     duplicate_ppm: u32,
@@ -507,7 +508,7 @@ pub fn errorClass(errno: u16) types.ErrorClass {
         .address_in_use => .address_in_use,
         .name_too_long => .other,
         .address_unavailable => .address_unavailable,
-        .invalid => .other,
+        .invalid => .invalid,
     };
 }
 
@@ -1156,7 +1157,10 @@ fn submitSendTo(simulator: *Simulator, state: *OpState) void {
     const source = &simulator.udp[udpIndex(args.socket)];
     assert(source.open);
     if (args.segment_bytes != 0 and simulator.chance(simulator.options.faults.gso_refused_ppm)) {
-        return simulator.complete(state, -errnoValue(.io), 0);
+        // Linux's two refusals (`udp_send_skb`): EIO when the device cannot
+        // checksum a segment, EINVAL when the path's MTU cannot carry one.
+        const refusal: Errno = if (simulator.prng.below(2) == 0) .io else .invalid;
+        return simulator.complete(state, -errnoValue(refusal), 0);
     }
     if (simulator.chance(simulator.options.faults.rebind_ppm)) {
         // A NAT rebind: the same socket, a new port as peers see it.

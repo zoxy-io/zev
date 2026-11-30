@@ -252,6 +252,7 @@ pub fn errorClass(errno: u16) types.ErrorClass {
         .ACCES, .PERM => .access_denied,
         .OPNOTSUPP => .unsupported,
         .IO => .io,
+        .INVAL => .invalid,
         else => .other,
     };
 }
@@ -590,9 +591,13 @@ pub fn udpAddress(backend: *IoUring, socket: types.UdpSocket) types.IpAddress {
     return socketName(@backingInt(socket), .local);
 }
 
-/// `UDP_MAX_SEGMENTS`. A device that cannot segment refuses the send with
-/// EIO (observed: net/ipv4/udp.c, `udp_send_skb`), which delivers
-/// `Unsupported`; the caller then stops segmenting.
+/// `UDP_MAX_SEGMENTS`. A segmented send the kernel will not cut is refused
+/// (net/ipv4/udp.c, `udp_send_skb`, read at Linux 6.1 and 7.2): EIO when
+/// the device cannot checksum it, EINVAL when a segment and its headers
+/// exceed the path's MTU, as on a 1460-byte cloud link or after a "packet
+/// too big" from a narrower path. Both deliver `Unsupported`; the caller
+/// then stops segmenting. The test below observes the EINVAL on the host's
+/// kernel (Linux 7.2.15 when written).
 pub fn udpSegmentsMax(backend: *IoUring, socket: types.UdpSocket) u16 {
     assert(backend.ring.fd >= 0);
     assert(@backingInt(socket) >= 0);
@@ -699,4 +704,49 @@ pub fn testFileClose(backend: *IoUring, file: types.File, path: [*:0]const u8) v
     _ = backend;
     _ = linux.close(@backingInt(file));
     _ = linux.unlink(path);
+}
+
+// Tests that need an answer only the real kernel gives, through an OS call
+// the generic layer may not make, live here rather than in loop_test.zig.
+
+test "io_uring: a segmented send the kernel refuses with EINVAL is Unsupported" {
+    const Io = @import("../loop.zig").Loop(IoUring);
+    const Sender = struct {
+        owner: Io.Owner = .{},
+        transmit: Io.DatagramOp = .{},
+        sent: ?types.SendTo = null,
+
+        fn onTransmit(sender: *@This(), outcome: types.SendTo) void {
+            sender.sent = outcome;
+        }
+    };
+    var loop: Io = undefined;
+    try loop.init(std.testing.allocator, .{
+        .ops_max = 4,
+        .cancels_max = 1,
+        .timers_max = 1,
+        .submission_entries = 8,
+        .buffer_count = 0,
+        .buffer_bytes = 0,
+        .backend = .{},
+    });
+    defer loop.deinit(std.testing.allocator);
+    const loopback: types.IpAddress = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 0 } };
+    const socket = try loop.udpBind(&loopback);
+    defer loop.closeUdp(socket);
+    // A socket that sends without checksums gets EINVAL for any segmented
+    // send (`udp_send_skb`), the answer a segment wider than the path's MTU
+    // gets: loopback's 64 KiB MTU cannot be made to show that one.
+    try loop.backend.setFlag(@backingInt(socket), linux.SOL.SOCKET, linux.SO.NO_CHECK);
+    const peer = loop.udpAddress(socket);
+    var sender: Sender = .{};
+
+    loop.sendTo(Sender, .transmit, &sender, socket, "aaaabbbb", 4, &peer, Sender.onTransmit);
+    try loop.run();
+    try std.testing.expectError(error.Unsupported, sender.sent.?.value);
+    try std.testing.expectEqual(types.ErrorClass.invalid, errorClass(sender.sent.?.errno));
+    // Unsegmented, the kernel has no segment to refuse.
+    loop.sendTo(Sender, .transmit, &sender, socket, "aaaa", 0, &peer, Sender.onTransmit);
+    try loop.run();
+    try std.testing.expectEqual(@as(u32, 4), try sender.sent.?.value);
 }

@@ -839,8 +839,10 @@ pub fn Loop(comptime Backend: type) type {
                 .send_to => {
                     if (result >= 0) return .{ .value = @intCast(result), .errno = 0 };
                     var outcome = failure(kind, result);
-                    // EIO and EOPNOTSUPP mean "the device would not segment"
-                    // only for a segmented send.
+                    // EIO, EOPNOTSUPP and EINVAL mean "this send will not be
+                    // segmented" only for a segmented send: the device cannot
+                    // checksum a segment, or the path's MTU cannot carry one.
+                    // An unsegmented send's EIO or EINVAL is `Unexpected`.
                     if (!op.flags.segmented) {
                         if (outcome.value == error.Unsupported) outcome.value = error.Unexpected;
                     }
@@ -910,7 +912,7 @@ pub fn Loop(comptime Backend: type) type {
                     else => error.Unexpected,
                 },
                 .send_to => return switch (class) {
-                    .unsupported, .io => error.Unsupported,
+                    .unsupported, .io, .invalid => error.Unsupported,
                     else => error.Unexpected,
                 },
                 .accept, .recv_from, .write, .wait => return error.Unexpected,
