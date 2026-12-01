@@ -259,6 +259,19 @@ test "loop: no public function but init and deinit takes an allocator" {
     }
 }
 
+fn initThenDeinit(allocator: std.mem.Allocator) !void {
+    var loop: Io = undefined;
+    try loop.init(allocator, options(1, Simulator.Faults.none));
+    loop.deinit(allocator);
+}
+
+test "loop: an init that runs out of memory partway returns everything it took" {
+    // Every allocation in turn fails — the loop's, the simulator's tables,
+    // and each half of a datagram socket's — and the failed init must
+    // leave nothing allocated behind it.
+    try testing.checkAllAllocationFailures(testing.allocator, initThenDeinit, .{});
+}
+
 test "loop: embedded types keep their sizes" {
     // Callers multiply these by their slot counts: a change is deliberate,
     // with its reason in the commit (docs/TIGER_STYLE.md, Comptime).

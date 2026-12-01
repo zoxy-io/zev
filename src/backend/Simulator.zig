@@ -447,39 +447,76 @@ fn initTables(simulator: *Simulator, allocator: std.mem.Allocator, config: contr
     errdefer freeUnfilled(allocator, simulator.memory);
     var rest = simulator.memory;
 
+    // Each table is freed if a later allocation fails, so a failed init
+    // leaves nothing behind: `deinit` needs a whole simulator.
     const flights_max = @as(usize, options.udp_sockets_max) * options.datagrams_max;
     simulator.flight_pool = try allocator.alloc(Flight, flights_max);
+    errdefer allocator.free(simulator.flight_pool);
     simulator.flight_slots = try allocator.alloc(*Flight, flights_max);
+    errdefer allocator.free(simulator.flight_slots);
     simulator.flights = heap_module.Heap(Flight).init(simulator.flight_slots);
     for (simulator.flight_pool, 0..) |*flight, index| {
         flight.* = .{ .bytes = take(&rest, options.datagram_bytes_max), .next_free = @intCast(index + 1) };
     }
 
     simulator.streams = try allocator.alloc(Stream, options.sockets_max);
+    errdefer allocator.free(simulator.streams);
     for (simulator.streams) |*stream| {
         stream.* = .{ .inbox = take(&rest, options.socket_buffer_bytes) };
     }
     simulator.listeners = try allocator.alloc(ListenerEntry, options.listeners_max);
+    errdefer allocator.free(simulator.listeners);
     for (simulator.listeners) |*listener| listener.* = .{};
     simulator.unix_paths = try allocator.alloc([unix_path_bytes_max]u8, @as(usize, options.listeners_max) * 4);
+    errdefer allocator.free(simulator.unix_paths);
     simulator.unix_path_lens = try allocator.alloc(u8, @as(usize, options.listeners_max) * 4);
+    errdefer allocator.free(simulator.unix_path_lens);
     simulator.udp = try allocator.alloc(UdpEntry, options.udp_sockets_max);
-    for (simulator.udp) |*entry| {
-        entry.* = .{
-            .slab = take(&rest, @as(usize, options.datagrams_max) * options.datagram_bytes_max),
-            .lengths = try allocator.alloc(u16, options.datagrams_max),
-            .senders = try allocator.alloc(types.IpAddress, options.datagrams_max),
-        };
-    }
+    errdefer allocator.free(simulator.udp);
+    try initUdpEntries(simulator.udp, allocator, &rest, options.datagrams_max, options.datagram_bytes_max);
+    errdefer freeUdpEntries(simulator.udp, allocator);
     simulator.files = try allocator.alloc(FileEntry, options.files_max);
+    errdefer allocator.free(simulator.files);
     for (simulator.files) |*file| file.* = .{ .bytes = take(&rest, options.file_bytes_max) };
     simulator.notifiers = try allocator.alloc(?*NotifierState, options.notifiers_max);
+    errdefer allocator.free(simulator.notifiers);
     @memset(simulator.notifiers, null);
     simulator.buffer_slab = take(&rest, group_bytes);
     assert(rest.len == 0);
     simulator.buffer_free = try allocator.alloc(u16, config.buffer_count);
     // Popped from the end, so ids come out lowest first.
     for (simulator.buffer_free, 0..) |*slot, index| slot.* = @intCast(config.buffer_count - 1 - index);
+}
+
+/// Each datagram socket's queue: its slab from `rest`, and the lengths and
+/// senders beside it. An entry that cannot get both returns what it got,
+/// and so do the entries before it.
+fn initUdpEntries(
+    entries: []UdpEntry,
+    allocator: std.mem.Allocator,
+    rest: *[]u8,
+    datagrams_max: u16,
+    datagram_bytes_max: u16,
+) error{OutOfMemory}!void {
+    const slab_bytes = @as(usize, datagrams_max) * datagram_bytes_max;
+    const rest_before = rest.len;
+    assert(rest_before >= entries.len * slab_bytes);
+    for (entries, 0..) |*entry, index| {
+        errdefer freeUdpEntries(entries[0..index], allocator);
+        const lengths = try allocator.alloc(u16, datagrams_max);
+        errdefer allocator.free(lengths);
+        const senders = try allocator.alloc(types.IpAddress, datagrams_max);
+        entry.* = .{ .slab = take(rest, slab_bytes), .lengths = lengths, .senders = senders };
+    }
+    assert(rest_before - rest.len == entries.len * slab_bytes);
+}
+
+fn freeUdpEntries(entries: []UdpEntry, allocator: std.mem.Allocator) void {
+    for (entries) |*entry| {
+        assert(entry.lengths.len == entry.senders.len);
+        allocator.free(entry.lengths);
+        allocator.free(entry.senders);
+    }
 }
 
 fn take(rest: *[]u8, bytes: usize) []u8 {
@@ -496,10 +533,7 @@ pub fn deinit(simulator: *Simulator, allocator: std.mem.Allocator) void {
     allocator.free(simulator.buffer_free);
     allocator.free(simulator.notifiers);
     allocator.free(simulator.files);
-    for (simulator.udp) |*entry| {
-        allocator.free(entry.lengths);
-        allocator.free(entry.senders);
-    }
+    freeUdpEntries(simulator.udp, allocator);
     allocator.free(simulator.udp);
     allocator.free(simulator.unix_path_lens);
     allocator.free(simulator.unix_paths);
