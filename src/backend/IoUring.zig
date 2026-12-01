@@ -123,6 +123,10 @@ buffer_count: u16,
 buffer_mask: u16,
 /// The errno behind the last synchronous call that failed (`lastErrno`).
 sync_errno: u16,
+/// Tests only: the most SQEs the next enter hands the kernel, and without
+/// waiting — what a kernel that cannot allocate a request partway does
+/// (`reap`). Null hands it all of them.
+submit_limit: if (builtin.is_test) ?u32 else void,
 
 pub fn init(backend: *IoUring, allocator: std.mem.Allocator, config: contract.Config(Options)) InitError!void {
     assert(config.submission_entries >= 1);
@@ -140,6 +144,7 @@ pub fn init(backend: *IoUring, allocator: std.mem.Allocator, config: contract.Co
         .buffer_count = config.buffer_count,
         .buffer_mask = 0,
         .sync_errno = 0,
+        .submit_limit = if (builtin.is_test) null else {},
     };
     errdefer backend.ring.deinit();
     try backend.checkKernel();
@@ -412,19 +417,42 @@ pub fn reap(backend: *IoUring, completions: []types.Completion, wait_ns: ?u64) c
         arg.ts = @intFromPtr(&spec);
     }
     const min_complete: u32 = if (wait_ns == 0) 0 else 1;
-    const flags = linux.IORING_ENTER_GETEVENTS | linux.IORING_ENTER_EXT_ARG;
+    var handed = to_submit;
+    var flags: u32 = linux.IORING_ENTER_GETEVENTS | linux.IORING_ENTER_EXT_ARG;
+    if (builtin.is_test) {
+        // A short submission on demand: the kernel is handed fewer and not
+        // asked to wait, as it returns early without waiting when it runs
+        // short.
+        if (backend.submit_limit) |limit| {
+            assert(limit >= 1);
+            backend.submit_limit = null;
+            if (limit < to_submit) {
+                handed = limit;
+                flags = 0;
+            }
+        }
+    }
     const rc = linux.syscall6(
         .io_uring_enter,
         @as(u32, @bitCast(backend.ring.fd)),
-        to_submit,
+        handed,
         min_complete,
         flags,
         @intFromPtr(&arg),
         @sizeOf(linux.io_uring_getevents_arg),
     );
     switch (linux.errno(rc)) {
-        // SUBMIT_ALL: every SQE is consumed, so the count is all of them.
-        .SUCCESS => assert(rc == to_submit),
+        // SUBMIT_ALL goes on past an SQE that fails, not past a request
+        // the kernel cannot allocate: then it consumes fewer, returns
+        // their count, and neither runs task work nor waits. With nothing
+        // consumed it answers EAGAIN instead, so a short count is progress
+        // (observed: `io_submit_sqes` and `io_uring_enter`, Linux 6.1 and
+        // 6.12). The rest stay queued in the SQ, and the next enter submits
+        // them first; what is ready already is collected now.
+        .SUCCESS => {
+            assert(rc <= handed);
+            if (handed != 0) assert(rc >= 1);
+        },
         // A wait that timed out, or a signal: either way, collect what is
         // there (documented: io_uring_enter(2), ETIME with EXT_ARG).
         .TIME, .INTR => {},
@@ -749,4 +777,70 @@ test "io_uring: a segmented send the kernel refuses with EINVAL is Unsupported" 
     loop.sendTo(Sender, .transmit, &sender, socket, "aaaa", 0, &peer, Sender.onTransmit);
     try loop.run();
     try std.testing.expectEqual(@as(u32, 4), try sender.sent.?.value);
+}
+
+test "io_uring: a short submission delivers every op once, the rest submitted by a later enter" {
+    const Io = @import("../loop.zig").Loop(IoUring);
+    const Peer = struct {
+        owner: Io.Owner = .{},
+        first: Io.DatagramOp = .{},
+        second: Io.DatagramOp = .{},
+        transmit: Io.DatagramOp = .{},
+        buffers: [2][16]u8 = undefined,
+        received: [2]?types.RecvFrom = .{ null, null },
+        sent: ?types.SendTo = null,
+
+        fn onFirst(peer: *@This(), outcome: types.RecvFrom) void {
+            assert(peer.received[0] == null);
+            peer.received[0] = outcome;
+        }
+
+        fn onSecond(peer: *@This(), outcome: types.RecvFrom) void {
+            assert(peer.received[1] == null);
+            peer.received[1] = outcome;
+        }
+
+        fn onTransmit(peer: *@This(), outcome: types.SendTo) void {
+            assert(peer.sent == null);
+            peer.sent = outcome;
+        }
+    };
+    var loop: Io = undefined;
+    try loop.init(std.testing.allocator, .{
+        .ops_max = 4,
+        .cancels_max = 1,
+        .timers_max = 1,
+        .submission_entries = 8,
+        .buffer_count = 0,
+        .buffer_bytes = 0,
+        .backend = .{},
+    });
+    defer loop.deinit(std.testing.allocator);
+    const loopback: types.IpAddress = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 0 } };
+    const socket = try loop.udpBind(&loopback);
+    defer loop.closeUdp(socket);
+    const address = loop.udpAddress(socket);
+    var peer: Peer = .{};
+
+    // Four SQEs: two receives, a cancel of the second, and a send to self.
+    loop.recvFrom(Peer, .first, &peer, socket, &peer.buffers[0], Peer.onFirst);
+    loop.recvFrom(Peer, .second, &peer, socket, &peer.buffers[1], Peer.onSecond);
+    loop.cancel(Peer, .second, &peer);
+    loop.sendTo(Peer, .transmit, &peer, socket, "short", 0, &address, Peer.onTransmit);
+    // The kernel takes one and stops, as when it cannot allocate a request
+    // for the next: the other three stay queued for a later enter.
+    loop.backend.submit_limit = 1;
+    try loop.tick(.nowait);
+    try std.testing.expectEqual(@as(u32, 3), loop.backend.ring.sq_ready());
+    try std.testing.expectEqual(@as(?types.SendTo, null), peer.sent);
+
+    try loop.run();
+    try std.testing.expectEqual(@as(u32, 5), try peer.sent.?.value);
+    const datagram = try peer.received[0].?.value;
+    try std.testing.expectEqualStrings("short", peer.buffers[0][0..datagram.len]);
+    try std.testing.expectError(error.Canceled, peer.received[1].?.value);
+    try std.testing.expectEqual(@as(u32, 0), loop.ops_in_flight);
+    try std.testing.expectEqual(@as(u32, 0), loop.cancels_in_flight);
+    try std.testing.expectEqual(@as(u64, 1), loop.counters.cancel_completions);
+    try std.testing.expectEqual(@as(u32, 0), loop.backend.ring.sq_ready());
 }
