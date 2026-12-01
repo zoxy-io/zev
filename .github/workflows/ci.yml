@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ci:
+    name: zig build ci (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # setup-zig reads minimum_zig_version from build.zig.zon.
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          use-cache: false # Run native tests on this runner, not from a restored build cache.
+      - run: zig build ci --summary all
+      - name: Run the README timer example
+        shell: bash
+        run: |
+          awk '
+            /^## Run a timer$/ { section = 1 }
+            section && /^```zig$/ { code = 1; next }
+            code && /^```$/ { exit }
+            code { print }
+          ' README.md > "$RUNNER_TEMP/timer.zig"
+          zig run --dep zev -Mroot="$RUNNER_TEMP/timer.zig" -Mzev=src/root.zig 2>&1 | diff -u <(echo timeout) -

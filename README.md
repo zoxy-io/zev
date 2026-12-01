@@ -1,71 +1,64 @@
 # zev
 
-A zero-allocation, io_uring-first event loop for Zig 0.17, built for
-[zoxy](https://github.com/zoxy-io/zoxy)'s single-threaded proxy.
+[![CI](https://github.com/zoxy-io/zev/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/zoxy-io/zev/actions/workflows/ci.yml)
 
-- **Exactly one delivery per armed op**, cancels included, owned by the
-  library: callbacks never run inside the call that armed or cancelled
-  their op, nor inside another callback.
-- **Userspace timers** that move earlier or later synchronously and ride
-  the backend's one wait per tick — no timer ever costs a syscall.
-- **No allocation after `init`**, and a completion queue that cannot
-  overflow because the loop counts and asserts its bound.
-- **Three backends under one generic layer**: io_uring (production), a
-  deterministic simulator (seeded faults, virtual clock), and kqueue for
-  macOS development.
+zev is the single-threaded Zig event loop behind [zoxy](https://github.com/zoxy-io/zoxy).
+It handles stream sockets, datagrams, file writes and timers without allocating
+after `init`. Each armed I/O operation gets one callback, even if cancelled.
+Callbacks run from the loop, never inline or nested.
+
+`zev.Platform` uses io_uring on Linux 6.1+ and kqueue on macOS for development.
+For tests, `zev.Loop(zev.Simulator)` provides a virtual clock and seeded I/O faults.
+
+## Install
+
+With Zig 0.17.1, run `zig fetch --save git+https://github.com/zoxy-io/zev.git`.
+Then add the module to your executable in `build.zig`:
+
+```zig
+const dep = b.dependency("zev", .{ .target = target, .optimize = optimize });
+exe.root_module.addImport("zev", dep.module("zev"));
+```
+
+## Run a timer
+
+This program prints `timeout` once and exits. The timer lives in `Alarm`;
+`run()` returns when there is no work left.
 
 ```zig
 const std = @import("std");
 const zev = @import("zev");
-const Io = zev.Loop(zev.Platform); // zev.Loop(zev.Simulator) under test
+const Io = zev.Loop(zev.Platform);
 
-const Stream = struct {
+const Alarm = struct {
     owner: Io.Owner = .{},
-    recv: Io.Op = .{},
-    idle: Io.Timer = .{},
-    loop: *Io,
-    socket: zev.Socket,
-    buffer: [4096]u8 = undefined,
+    timer: Io.Timer = .{},
 
-    fn start(stream: *Stream) void {
-        stream.armIdle();
-        stream.loop.recv(Stream, .recv, stream, stream.socket, &stream.buffer, onRecv);
-    }
-
-    fn armIdle(stream: *Stream) void {
-        // Earlier or later, armed or not: a store or a heap move, never a syscall.
-        stream.loop.timerSet(Stream, .idle, stream, stream.loop.now() + 30 * std.time.ns_per_s, onIdle);
-    }
-
-    fn onRecv(stream: *Stream, outcome: zev.Recv) void {
-        const bytes = outcome.value catch return stream.teardown();
-        _ = bytes; // ... use stream.buffer[0..bytes]
-        stream.armIdle();
-        stream.loop.recv(Stream, .recv, stream, stream.socket, &stream.buffer, onRecv);
-    }
-
-    fn onIdle(stream: *Stream) void {
-        stream.teardown();
-    }
-
-    /// Teardown is a state: force what is armed, then wait for the drain.
-    fn teardown(stream: *Stream) void {
-        if (stream.owner.closing()) return;
-        stream.loop.timerStop(Stream, .idle, stream);
-        stream.loop.shutdown(stream.socket, .both); // the armed recv completes
-        stream.loop.close(Stream, stream, onDrained);
-    }
-
-    fn onDrained(stream: *Stream) void {
-        stream.loop.closeSocket(stream.socket); // nothing references it now
+    fn onTimeout(_: *Alarm) void {
+        std.debug.print("timeout\n", .{});
     }
 };
+
+pub fn main(init: std.process.Init) !void {
+    var loop: Io = undefined;
+    try loop.init(init.gpa, .{
+        .ops_max = 1,
+        .cancels_max = 0,
+        .timers_max = 1,
+        .submission_entries = 1,
+        .buffer_count = 0,
+        .buffer_bytes = 0,
+        .backend = .{},
+    });
+    defer loop.deinit(init.gpa);
+
+    var alarm: Alarm = .{};
+    const deadline = loop.now() + 10 * std.time.ns_per_ms;
+    loop.timerSet(Alarm, .timer, &alarm, deadline, Alarm.onTimeout);
+    errdefer loop.timerStop(Alarm, .timer, &alarm);
+    try loop.run();
+}
 ```
 
-The example is compiled and run by `src/example_test.zig`.
-
-Read [docs/DESIGN.md](docs/DESIGN.md) for the design,
-[docs/TIGER_STYLE.md](docs/TIGER_STYLE.md) for the rules, and
-[CLAUDE.md](CLAUDE.md) for the gates. `zig build ci` runs them all;
-`zig build test -Dlinux-docker` runs the io_uring backend against a real
-kernel from macOS.
+For socket I/O, see the [stream with an idle timeout](src/example_test.zig).
+The [design](docs/DESIGN.md) covers cancellation, owner lifetimes and memory budgets.

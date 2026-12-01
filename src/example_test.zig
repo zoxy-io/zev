@@ -1,12 +1,11 @@
-//! The README's example, compiled and run under the simulator so the
-//! README cannot drift from the API.
+//! Stream example: an idle timeout shuts down a pending receive and the
+//! owner drains before the socket is closed. Tested under the simulator.
 
 const std = @import("std");
 const zev = @import("root.zig");
 
 const Io = zev.Loop(zev.Simulator);
 
-// --- README example begins -------------------------------------------------
 const Stream = struct {
     owner: Io.Owner = .{},
     recv: Io.Op = .{},
@@ -50,7 +49,6 @@ const Stream = struct {
         stream.closed = true;
     }
 };
-// --- README example ends ---------------------------------------------------
 
 const Acceptor = struct {
     owner: Io.Owner = .{},
