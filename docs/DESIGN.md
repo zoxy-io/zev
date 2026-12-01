@@ -192,9 +192,11 @@ a virtual clock that jumps to the next event, and a seeded adversary:
   the same in both copies), sent from source port 0 (which Linux
   delivers, and which no reply can go to), or held in flight by a uniform
   draw, which reorders them. In flight a datagram is the network's: it
-  lands on whichever socket holds its address when it arrives, if any,
-  and one sent while the network holds as many as all receive queues
-  together is lost;
+  lands on whichever socket holds its address when it arrives, if any —
+  bound to it exactly, or else to the unspecified address on its port, as
+  a dial reaches a listener — and one sent while the network holds as
+  many as all receive queues together is lost. A socket bound to the
+  unspecified address sends from loopback, as the kernel's route picks;
 - NAT rebinds: a send from which on its socket's datagrams carry a new
   source port, for good, while replies to that port still arrive (and,
   kinder than a NAT, so do those to the bound one, the only address a

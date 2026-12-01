@@ -35,6 +35,7 @@ pub fn Suite(comptime Backend: type) type {
             .{ "reset reaches the peer", resetReachesPeer },
             .{ "buffer select and exhaustion", bufferSelect },
             .{ "datagrams carry their sender", datagrams },
+            .{ "a wildcard-bound datagram socket receives at its port", wildcardReceive },
             .{ "many receives wait on one datagram socket", manyReceives },
             .{ "file write appends", fileWrite },
             .{ "notifier wakes a waiter", notifier },
@@ -499,6 +500,40 @@ pub fn Suite(comptime Backend: type) type {
         }
 
         const receivers_count: u32 = 4;
+
+        /// Bound to 0.0.0.0, a socket answers to every IPv4 address at its
+        /// port: here a datagram addressed to loopback. Its reply comes from
+        /// the address the request went to, as the route picks a source,
+        /// never from 0.0.0.0, which no peer could match its request to.
+        fn wildcardReceive(loop: *Io) ScenarioError!void {
+            const any4: types.IpAddress = .{ .ip4 = .{ .bytes = .{ 0, 0, 0, 0 }, .port = 0 } };
+            const wildcard = try loop.udpBind(&any4);
+            defer loop.closeUdp(wildcard);
+            const a = try loop.udpBind(&loopback4);
+            defer loop.closeUdp(a);
+            var receiver: DatagramPeer = .{};
+            var sender: DatagramPeer = .{};
+            loop.recvFrom(DatagramPeer, .receive, &receiver, wildcard, &receiver.buffer, DatagramPeer.onReceive);
+            var destination = loopback4;
+            destination.setPort(loop.udpAddress(wildcard).getPort());
+            loop.sendTo(DatagramPeer, .transmit, &sender, a, "wildcard", 0, &destination, DatagramPeer.onTransmit);
+            try drive(loop, &receiver.done);
+            try driveUntil(loop, DatagramPeer, &sender, DatagramPeer.transmitted);
+            const datagram = receiver.received.?.value catch return error.ScenarioFailed;
+            try expect(std.mem.eql(u8, receiver.buffer[0..datagram.len], "wildcard"));
+            try expect(datagram.peer.getPort() == loop.udpAddress(a).getPort());
+            try expect((sender.sent.?.value catch 0) == "wildcard".len);
+
+            receiver.sent = null;
+            sender.done = false;
+            loop.recvFrom(DatagramPeer, .receive, &sender, a, &sender.buffer, DatagramPeer.onReceive);
+            loop.sendTo(DatagramPeer, .transmit, &receiver, wildcard, "reply", 0, &datagram.peer, DatagramPeer.onTransmit);
+            try drive(loop, &sender.done);
+            try driveUntil(loop, DatagramPeer, &receiver, DatagramPeer.transmitted);
+            const reply = sender.received.?.value catch return error.ScenarioFailed;
+            try expect(std.mem.eql(u8, sender.buffer[0..reply.len], "reply"));
+            try expect(reply.peer.eql(&destination));
+        }
 
         const Receiver = struct {
             owner: Io.Owner = .{},

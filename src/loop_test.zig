@@ -503,6 +503,71 @@ test "loop: a NAT-rebound sender arrives from a new port, and a reply to it stil
     try testing.expectEqual(seen.getPort(), (try at_server.got[0].?.value).peer.getPort());
 }
 
+/// Ticks until `receiver` has its first datagram and `datagrams` its send.
+fn tickUntilReceived(loop: *Io, receiver: *const Receiver, datagrams: *const Datagrams) !void {
+    var ticks: u32 = 0;
+    while (receiver.got[0] == null or datagrams.sent == null) : (ticks += 1) {
+        assert(ticks < 64);
+        try loop.tick(.wait);
+    }
+}
+
+test "loop: a wildcard-bound datagram socket answers where no exact one does, at either port" {
+    var loop: Io = undefined;
+    try loop.init(testing.allocator, options(6, Simulator.Faults.none));
+    defer loop.deinit(testing.allocator);
+    const any4: types.IpAddress = .{ .ip4 = .{ .bytes = .{ 0, 0, 0, 0 }, .port = 0 } };
+    const wildcard = try loop.udpBind(&any4);
+    defer loop.closeUdp(wildcard);
+    var exact_address = loopback.ip;
+    exact_address.setPort(loop.udpAddress(wildcard).getPort());
+    const exact = try loop.udpBind(&exact_address);
+    defer loop.closeUdp(exact);
+    const client = try loop.udpBind(&loopback.ip);
+    defer loop.closeUdp(client);
+    var at_wildcard: Receiver = .{};
+    var at_exact: Receiver = .{};
+    var at_client: Receiver = .{};
+    at_wildcard.arm(&loop, wildcard, 1);
+    at_exact.arm(&loop, exact, 1);
+    var datagrams: Datagrams = .{};
+
+    // The socket bound to exactly the address takes it, as the kernel's
+    // most specific match does. Linux lets the two share a port only with
+    // SO_REUSEADDR; the simulator's bind does not refuse the overlap.
+    loop.sendTo(Datagrams, .transmit, &datagrams, client, "exact", 0, &exact_address, Datagrams.onTransmit);
+    try tickUntilReceived(&loop, &at_exact, &datagrams);
+    try testing.expectEqualStrings("exact", try at_exact.bytes(0));
+    try testing.expectEqual(@as(?types.RecvFrom, null), at_wildcard.got[0]);
+
+    // Another local address at that port: only the wildcard socket answers.
+    var other = exact_address;
+    other.ip4.bytes = .{ 127, 0, 0, 2 };
+    datagrams.sent = null;
+    loop.sendTo(Datagrams, .transmit, &datagrams, client, "other", 0, &other, Datagrams.onTransmit);
+    try tickUntilReceived(&loop, &at_wildcard, &datagrams);
+    try testing.expectEqualStrings("other", try at_wildcard.bytes(0));
+
+    // Rebound, the wildcard socket sends from loopback at a new port, and
+    // a reply to that port still reaches it.
+    loop.backend.options.faults.rebind_ppm = 1_000_000;
+    at_client.arm(&loop, client, 1);
+    datagrams.sent = null;
+    const client_address = loop.udpAddress(client);
+    loop.sendTo(Datagrams, .transmit, &datagrams, wildcard, "rebound", 0, &client_address, Datagrams.onTransmit);
+    try tickUntilReceived(&loop, &at_client, &datagrams);
+    const seen = (try at_client.got[0].?.value).peer;
+    try testing.expect(seen.getPort() != exact_address.getPort());
+    try testing.expectEqualSlices(u8, &.{ 127, 0, 0, 1 }, &seen.ip4.bytes);
+    loop.backend.options.faults.rebind_ppm = 0;
+    at_wildcard = .{};
+    at_wildcard.arm(&loop, wildcard, 1);
+    datagrams.sent = null;
+    loop.sendTo(Datagrams, .transmit, &datagrams, client, "reply", 0, &seen, Datagrams.onTransmit);
+    try tickUntilReceived(&loop, &at_wildcard, &datagrams);
+    try testing.expectEqualStrings("reply", try at_wildcard.bytes(0));
+}
+
 test "loop: a rebind after the ephemeral counter wraps skips every port a socket holds" {
     var faults = Simulator.Faults.none;
     faults.rebind_ppm = 1_000_000;

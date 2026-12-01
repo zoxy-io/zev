@@ -1113,8 +1113,7 @@ fn findListener(simulator: *Simulator, address: *const types.Address) ?*Listener
 }
 
 /// The listener a dial reaches: one bound to exactly its address, or else
-/// one bound to the unspecified address on its port — `0.0.0.0` for IPv4,
-/// `::` for both families, as a dual-stack kernel routes them.
+/// one bound to the unspecified address on its port (`wildcardCovers`).
 fn routeListener(simulator: *Simulator, address: *const types.Address) ?*ListenerEntry {
     if (simulator.findListener(address)) |exact| return exact;
     if (address.* != .ip) return null;
@@ -1124,13 +1123,19 @@ fn routeListener(simulator: *Simulator, address: *const types.Address) ?*Listene
         if (!listener.open or listener.address != .ip) continue;
         const bound = listener.address.ip;
         if (bound.getPort() != port) continue;
-        const wildcard = switch (bound) {
-            .ip4 => |ip4| address.ip == .ip4 and std.mem.allEqual(u8, &ip4.bytes, 0),
-            .ip6 => |ip6| std.mem.allEqual(u8, &ip6.bytes, 0),
-        };
-        if (wildcard) return listener;
+        if (wildcardCovers(&bound, &address.ip)) return listener;
     }
     return null;
+}
+
+/// Whether a socket bound to `bound` answers to `to`'s host as the
+/// unspecified address: `0.0.0.0` for IPv4, `::` for both families, as a
+/// dual-stack kernel routes them. Ports are the caller's to compare.
+fn wildcardCovers(bound: *const types.IpAddress, to: *const types.IpAddress) bool {
+    return switch (bound.*) {
+        .ip4 => |ip4| to.* == .ip4 and std.mem.allEqual(u8, &ip4.bytes, 0),
+        .ip6 => |ip6| std.mem.allEqual(u8, &ip6.bytes, 0),
+    };
 }
 
 fn addressEql(a: *const types.Address, b: *const types.Address) bool {
@@ -1231,15 +1236,32 @@ fn submitSendTo(simulator: *Simulator, state: *OpState) void {
         source.external.setPort(simulator.freeUdpPort());
         assert(!source.external.eql(&source.address));
     }
+    const from = datagramSource(source, &args.peer);
     const segment: usize = if (args.segment_bytes == 0) args.bytes.len else args.segment_bytes;
     var offset: usize = 0;
     // One datagram for an empty send; otherwise one per segment.
     while (true) : (offset += segment) { // lint:unbounded-ok — `offset` grows by `segment` ≥ 1 to `bytes.len`.
         const end = @min(offset + segment, args.bytes.len);
-        simulator.deliverDatagram(source.external, args.peer, args.bytes[offset..end]);
+        simulator.deliverDatagram(from, args.peer, args.bytes[offset..end]);
         if (end >= args.bytes.len) break;
     }
     simulator.complete(state, @intCast(args.bytes.len), 0);
+}
+
+/// The address a datagram from `source` carries: its external one, or, for
+/// a socket bound to the unspecified address, the loopback address of the
+/// destination's family at its external port — the source a kernel's route
+/// picks for a loopback destination, as `dialerAddress` is for a dial. A
+/// reply then comes from the address its request went to.
+fn datagramSource(source: *const UdpEntry, to: *const types.IpAddress) types.IpAddress {
+    assert(source.open);
+    assert(source.external.getPort() != 0);
+    if (!wildcardCovers(&source.external, to)) return source.external;
+    const port = source.external.getPort();
+    return switch (to.*) {
+        .ip4 => .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = port } },
+        .ip6 => .{ .ip6 = .{ .bytes = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 }, .port = port } },
+    };
 }
 
 fn deliverDatagram(simulator: *Simulator, from: types.IpAddress, to: types.IpAddress, bytes: []const u8) void {
@@ -1280,13 +1302,27 @@ fn deliverDatagram(simulator: *Simulator, from: types.IpAddress, to: types.IpAdd
 fn landDatagram(simulator: *Simulator, from: types.IpAddress, to: types.IpAddress, bytes: []const u8, corruption: ?Corruption) void {
     assert(to.getPort() != 0);
     assert(bytes.len <= simulator.options.datagram_bytes_max);
+    const entry = simulator.routeDatagram(&to) orelse return;
+    simulator.storeDatagram(entry, from, bytes, corruption);
+    simulator.pumpUdp(entry);
+}
+
+/// The socket a datagram reaches, as a dial reaches a listener: one bound
+/// or rebound to exactly its address, or else one bound to the
+/// unspecified address (`wildcardCovers`) on either of its ports.
+fn routeDatagram(simulator: *Simulator, to: *const types.IpAddress) ?*UdpEntry {
+    assert(to.getPort() != 0);
+    assert(simulator.udp.len == simulator.options.udp_sockets_max);
     for (simulator.udp) |*entry| {
         if (!entry.open) continue;
-        if (!entry.address.eql(&to) and !entry.external.eql(&to)) continue;
-        simulator.storeDatagram(entry, from, bytes, corruption);
-        simulator.pumpUdp(entry);
-        return;
+        if (entry.address.eql(to) or entry.external.eql(to)) return entry;
     }
+    for (simulator.udp) |*entry| {
+        if (!entry.open) continue;
+        if (entry.address.getPort() != to.getPort() and entry.external.getPort() != to.getPort()) continue;
+        if (wildcardCovers(&entry.address, to)) return entry;
+    }
+    return null;
 }
 
 /// A datagram onto the network, to land `delay_ns` from now: lost if the
