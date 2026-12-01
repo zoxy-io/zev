@@ -202,8 +202,10 @@ original.
   delivering, setting and resetting a timer are O(1) or O(log n); no tick walks
   every owner, every timer or every buffer. Pushing a deadline later — the
   common case for an idle timeout — is a store.
-- **The clock is read at most once per tick.** Everything delivered in a batch
-  sees that one reading.
+- **The clock is read at most once per tick, after the wait.** Everything
+  delivered in a batch sees that one reading. A tick the caller drives, and
+  `run`'s first, may read it once more before a wait a timer bounds, since
+  the caller may have paused (DESIGN.md §5).
 
 ### Performance is a gate, not an aspiration
 

@@ -86,7 +86,7 @@ a cell. A datagram op (`DatagramOp`) is a cell plus the message header the
 kernel reads and writes for it.
 
 **Delivery discipline.** One tick is: one backend reap (flush, wait once,
-copy at most `completions_per_tick_max` completions), one clock read, then
+copy at most `completions_per_tick_max` completions), one clock read (§5), then
 in order — deliver completions, fire due timers, run the posts queued
 before this tick, run owed drain notifications. A callback therefore never
 runs inside the call that armed or cancelled its op, inside another
@@ -169,9 +169,13 @@ same batch is skipped.
 involvement: the replacement for zero-delay kernel timers.
 
 **The clock** is read once per tick, after the wait returns, and frozen
-across the batch (`Loop.now`). The wait timeout is computed from the
-previous tick's reading, so a timer can fire late by one tick's processing
-time; deadline logic must be correct under that bound.
+across the batch (`Loop.now`). Within `run` the wait timeout is computed
+from the previous tick's reading, so a timer can fire late by one tick's
+processing time; deadline logic must be correct under that bound. A tick
+the caller drives, and `run`'s first, may follow a pause of any length, so
+before a wait a timer bounds — the earliest key still ahead of the reading
+in hand — it reads the clock once more: a timer that came due during the
+pause fires on entry instead of being waited for again.
 
 ## 6. The simulator
 

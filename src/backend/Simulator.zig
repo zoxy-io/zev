@@ -556,6 +556,15 @@ pub fn nowNs(simulator: *Simulator) u64 {
     return simulator.now_ns;
 }
 
+/// Time passing outside the loop: a caller that pauses before `run`, or
+/// between the ticks it drives. Whatever comes due meanwhile is collected
+/// by the next reap.
+pub fn elapse(simulator: *Simulator, ns: u64) void {
+    assert(ns <= std.time.ns_per_hour);
+    assert(simulator.now_ns <= std.math.maxInt(u64) - ns);
+    simulator.now_ns += ns;
+}
+
 pub fn errorClass(errno: u16) types.ErrorClass {
     assert(errno != 0);
     assert(errno < 4096);

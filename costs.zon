@@ -27,7 +27,7 @@
             .cancel_submissions = 0,
             .cancel_completions = 0,
             .reaps = 2,
-            .clock_reads = 3,
+            .clock_reads = 4,
             .timer_requeues = 1,
         },
         .{
@@ -37,7 +37,7 @@
             .cancel_submissions = 0,
             .cancel_completions = 0,
             .reaps = 1,
-            .clock_reads = 2,
+            .clock_reads = 3,
             .timer_requeues = 0,
         },
         .{

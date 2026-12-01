@@ -52,7 +52,9 @@ pub fn Loop(comptime Backend: type) type {
         const Self = @This();
 
         backend: Backend,
-        /// The monotonic clock, read once per tick after the wait returns.
+        /// The monotonic clock, read once per tick after the wait returns,
+        /// and before a timer's wait in a tick a caller may have paused
+        /// before (DESIGN.md §5).
         now_ns: u64,
         ops_in_flight: u32,
         ops_max: u32,
@@ -322,13 +324,19 @@ pub fn Loop(comptime Backend: type) type {
         /// drives — it is read afresh, so a deadline set during setup is
         /// measured from when it was set, not from the last tick.
         pub fn now(loop: *Self) u64 {
-            if (!loop.in_tick) {
-                loop.now_ns = @max(loop.now_ns, loop.backend.nowNs());
-                loop.counters.clock_reads += 1;
-            }
+            if (!loop.in_tick) loop.readClock();
             // Read at init, so never the zero a forgotten read would leave.
             assert(loop.now_ns != 0);
             return loop.now_ns;
+        }
+
+        /// The clock read afresh. Monotonic, so never earlier than the
+        /// reading it replaces.
+        fn readClock(loop: *Self) void {
+            const previous = loop.now_ns;
+            loop.now_ns = @max(loop.now_ns, loop.backend.nowNs());
+            loop.counters.clock_reads += 1;
+            assert(loop.now_ns >= previous);
         }
 
         pub fn stop(loop: *Self) void {
@@ -351,10 +359,14 @@ pub fn Loop(comptime Backend: type) type {
         pub fn run(loop: *Self) contract.ReapError!void {
             assert(!loop.in_tick);
             loop.stopped = false;
+            // The caller may have paused before calling; after the first
+            // tick, each follows straight on from the last one's reading.
+            var since: Since = .caller;
             // lint:unbounded-ok — runs until stop() or no work remains; each pass is one bounded tick.
             while (!loop.stopped) {
                 if (!loop.hasWork()) return;
-                try loop.tick(.wait);
+                try loop.tickSince(.wait, since);
+                since = .tick;
             }
         }
 
@@ -372,15 +384,25 @@ pub fn Loop(comptime Backend: type) type {
 
         pub const TickMode = enum { nowait, wait };
 
+        /// What has happened since the clock was last read, as a tick
+        /// begins: only the tick before it (`run`), or whatever the caller
+        /// did, a pause included (a tick the caller drives, `run`'s first).
+        const Since = enum { tick, caller };
+
         /// One tick: flush and wait once, then deliver completions, fire due
         /// timers, run the posts queued before this tick and the drain
         /// notifications owed, each phase bounded.
         pub fn tick(loop: *Self, mode: TickMode) contract.ReapError!void {
             assert(!loop.in_tick);
+            return loop.tickSince(mode, .caller);
+        }
+
+        fn tickSince(loop: *Self, mode: TickMode, since: Since) contract.ReapError!void {
+            assert(!loop.in_tick);
             loop.in_tick = true;
             defer loop.in_tick = false;
             const queued = !loop.posts.empty() or !loop.drains.empty();
-            const wait_ns = loop.waitFor(mode, queued);
+            const wait_ns = loop.waitFor(mode, queued, since);
             // A failed reap delivers nothing and leaves both queues where
             // they are, for the next tick. The reap runs no callback, so
             // the queues it leaves are the ones the wait was computed from;
@@ -406,13 +428,20 @@ pub fn Loop(comptime Backend: type) type {
         /// How long the backend may block: not at all with work already in
         /// hand, until the earliest timer key otherwise, and indefinitely
         /// only when nothing but armed ops remain.
-        fn waitFor(loop: *const Self, mode: TickMode, queued: bool) ?u64 {
+        fn waitFor(loop: *Self, mode: TickMode, queued: bool, since: Since) ?u64 {
             assert(loop.in_tick);
             assert(loop.timers.count <= loop.timers.capacity());
             if (mode == .nowait) return 0;
             if (queued) return 0;
             if (loop.backlog) return 0;
-            if (loop.timers.peek()) |timer| return timer.key_ns -| loop.now_ns;
+            if (loop.timers.peek()) |timer| {
+                // Due by the reading in hand: the clock only moves on.
+                if (timer.key_ns <= loop.now_ns) return 0;
+                // A caller's pause since that reading may have made it due:
+                // read again, or the tick waits out the time already gone.
+                if (since == .caller) loop.readClock();
+                return timer.key_ns -| loop.now_ns;
+            }
             // Nothing could ever deliver: do not block.
             if (loop.ops_in_flight == 0) {
                 if (loop.cancels_in_flight == 0) return 0;

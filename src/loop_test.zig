@@ -183,6 +183,35 @@ test "loop: timers fire in deadline order, a later move is a store, an earlier m
     try testing.expectEqual(@as(u64, 0), loop.counters.submissions);
 }
 
+test "loop: a timer that came due while the caller paused fires without another wait" {
+    var loop: Io = undefined;
+    try loop.init(testing.allocator, options(2, Simulator.Faults.none));
+    defer loop.deinit(testing.allocator);
+    var clock: Clock = .{ .loop = &loop };
+    const ms = std.time.ns_per_ms;
+
+    // A tick the caller drives, entered 3 ms after the deadline.
+    const armed_at = loop.now();
+    loop.timerSet(Clock, .first, &clock, armed_at + 40 * ms, Clock.onFirst);
+    loop.backend.elapse(43 * ms);
+    try loop.tick(.wait);
+    try testing.expectEqualStrings("1", clock.order[0..clock.order_len]);
+    // Fired on entry: not 40 ms more, measured from the reading at arming.
+    try testing.expectEqual(armed_at + 43 * ms, loop.now());
+
+    // And `run`, entered after the same pause. Only its first tick reads
+    // the clock before waiting: the second waits from the first's reading.
+    const set_at = loop.now();
+    loop.timerSet(Clock, .second, &clock, set_at + 40 * ms, Clock.onSecond);
+    loop.timerSet(Clock, .first, &clock, set_at + 100 * ms, Clock.onFirst);
+    loop.backend.elapse(43 * ms);
+    const reads = loop.counters.clock_reads;
+    try loop.run();
+    try testing.expectEqualStrings("121", clock.order[0..clock.order_len]);
+    try testing.expectEqual(reads + 3, loop.counters.clock_reads);
+    try testing.expectEqual(set_at + 100 * ms, loop.now());
+}
+
 test "loop: a stopped timer never fires and a post runs on the next tick, not inline" {
     var loop: Io = undefined;
     try loop.init(testing.allocator, options(3, Simulator.Faults.none));
