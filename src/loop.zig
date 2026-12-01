@@ -34,6 +34,8 @@ comptime {
     // A tick's two timer bounds are one budget split in two halves.
     assert(timer_requeues_per_tick_max == timers_per_tick_max);
     assert(completions_per_tick_max >= timers_per_tick_max);
+    // An expiring timer's slot in the batch fits its `batch_index`.
+    assert(timers_per_tick_max - 1 <= std.math.maxInt(u16));
 }
 /// Timers one tick re-queues at most: a batch of deadlines moved later in
 /// one tick shares one key, so it comes due — and moves on — together.
@@ -63,7 +65,10 @@ pub fn Loop(comptime Backend: type) type {
         timers: heap_module.Heap(Timer),
         timer_slots: []*Timer,
         timer_sequence: u64,
-        expiring: [timers_per_tick_max]*Timer,
+        /// This tick's expiry batch. An entry is cleared when its timer is
+        /// stopped or set again before it fires, so the batch never reads
+        /// a timer whose owner may have drained meanwhile.
+        expiring: [timers_per_tick_max]?*Timer,
         posts: Fifo(Post),
         drains: Fifo(Owner),
         buffer_checked_out: []bool,
@@ -179,6 +184,8 @@ pub fn Loop(comptime Backend: type) type {
             /// Insertion order among equal keys. 64 bits: it never wraps.
             sequence: u64 = 0,
             heap_index: u32 = heap_module.index_none,
+            /// Its entry in the tick's expiry batch, while expiring.
+            batch_index: u16 = 0,
             state: State = .idle,
 
             pub const State = enum(u8) { idle, armed, expiring };
@@ -491,6 +498,7 @@ pub fn Loop(comptime Backend: type) type {
                     continue;
                 }
                 timer.state = .expiring;
+                timer.batch_index = @intCast(expired);
                 loop.expiring[expired] = timer;
                 expired += 1;
             }
@@ -499,9 +507,14 @@ pub fn Loop(comptime Backend: type) type {
             // Stopped at a bound with due timers left: the next tick goes on.
             if (expired == timers_per_tick_max) loop.backlog = true;
             if (requeued == timer_requeues_per_tick_max) loop.backlog = true;
-            for (loop.expiring[0..expired]) |timer| {
-                // Stopped or set again by an earlier callback in this batch.
-                if (timer.state != .expiring) continue;
+            for (loop.expiring[0..expired], 0..) |entry, index| {
+                // Stopped or set again by an earlier callback in this batch:
+                // retired, and its owner, which may have drained since, is
+                // not read.
+                const timer = entry orelse continue;
+                assert(timer.state == .expiring);
+                assert(timer.batch_index == index);
+                loop.expiring[index] = null;
                 timer.state = .idle;
                 const thunk = timer.thunk.?;
                 timer.thunk = null;
@@ -991,9 +1004,12 @@ pub fn Loop(comptime Backend: type) type {
                         loop.timers.decreased(timer);
                     }
                 },
-                // Popped this tick and not yet fired: queue it again; the
-                // expiry batch skips it.
-                .expiring => loop.queueTimer(timer, deadline_ns),
+                // Popped this tick and not yet fired: out of the batch, and
+                // queued again.
+                .expiring => {
+                    loop.retireExpiring(timer);
+                    loop.queueTimer(timer, deadline_ns);
+                },
             }
             assert(timer.state == .armed);
             assert(timer.key_ns <= timer.deadline_ns);
@@ -1010,7 +1026,7 @@ pub fn Loop(comptime Backend: type) type {
             switch (timer.state) {
                 .idle => return,
                 .armed => loop.timers.remove(timer),
-                .expiring => {},
+                .expiring => loop.retireExpiring(timer),
             }
             timer.state = .idle;
             timer.thunk = null;
@@ -1018,6 +1034,16 @@ pub fn Loop(comptime Backend: type) type {
             const header = ownerOf(T, owner);
             release(header);
             loop.settleReleased(header);
+        }
+
+        /// Take a popped timer out of the expiry batch before it fires. The
+        /// owner reference it held goes with it — kept by `timerSet`,
+        /// released by `timerStop` — so nothing in the batch outlives it.
+        fn retireExpiring(loop: *Self, timer: *Timer) void {
+            assert(loop.in_tick);
+            assert(timer.state == .expiring);
+            assert(loop.expiring[timer.batch_index] == timer);
+            loop.expiring[timer.batch_index] = null;
         }
 
         fn queueTimer(loop: *Self, timer: *Timer, deadline_ns: u64) void {

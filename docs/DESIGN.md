@@ -163,7 +163,9 @@ an SQE. At most `timers_per_tick_max` timers fire and at most
 later in one tick shares one frozen-clock key, so it comes due together,
 and the cap keeps that batch from turning one tick into O(n log n) work. A timer popped
 for firing and then stopped or set again by an earlier callback in the
-same batch is skipped.
+same batch is skipped: stopping or setting it clears its batch entry, so
+the batch never reads it again. Its owner may drain within the batch, and
+be released or reused before the batch ends.
 
 **Posts** (`Post`, 16 bytes) defer a call to the next tick with no kernel
 involvement: the replacement for zero-delay kernel timers.

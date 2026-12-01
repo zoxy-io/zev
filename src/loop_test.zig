@@ -260,6 +260,94 @@ test "loop: a failed reap leaves queued posts and drains to the next tick, each 
     try testing.expect(!loop.hasWork());
 }
 
+/// Owner A, closing with two timers in one expiry batch; owner B, whose
+/// timer stops one of A's from inside that batch (issue #15).
+const Batched = struct {
+    owner: Io.Owner = .{},
+    first: Io.Timer = .{},
+    second: Io.Timer = .{},
+    fired: [2]u8 = .{ 0, 0 },
+    drains: u8 = 0,
+
+    var stale_fires: u32 = 0;
+
+    fn onFirst(batched: *Batched) void {
+        batched.fired[0] += 1;
+    }
+
+    fn onSecond(batched: *Batched) void {
+        batched.fired[1] += 1;
+    }
+
+    /// The owner's bytes are the caller's again: here reused for something
+    /// that happens to read as a timer still expiring. A loop that kept a
+    /// batch entry for it would fire `staleFire`.
+    fn onDrained(batched: *Batched) void {
+        batched.drains += 1;
+        batched.second = .{ .thunk = &staleFire, .state = .expiring };
+    }
+
+    fn staleFire(loop: *Io, timer: *Io.Timer) void {
+        _ = loop;
+        _ = timer;
+        stale_fires += 1;
+    }
+};
+
+const Stopper = struct {
+    owner: Io.Owner = .{},
+    timer: Io.Timer = .{},
+    loop: *Io,
+    target: *Batched,
+    rearm: bool = false,
+
+    fn onFire(stopper: *Stopper) void {
+        if (stopper.rearm) {
+            // Set again while popped: it fires on a later tick, once.
+            stopper.loop.timerSet(Batched, .second, stopper.target, stopper.loop.now(), Batched.onSecond);
+        } else {
+            stopper.loop.timerStop(Batched, .second, stopper.target);
+        }
+    }
+};
+
+test "loop: a timer stopped inside its expiry batch is never read again, even after its owner drains" {
+    var loop: Io = undefined;
+    try loop.init(testing.allocator, options(5, Simulator.Faults.none));
+    defer loop.deinit(testing.allocator);
+    var batched: Batched = .{};
+    var stopper: Stopper = .{ .loop = &loop, .target = &batched };
+    Batched.stale_fires = 0;
+    const due = loop.now() + 10;
+    // One key, so one batch, in insertion order: the stopper first.
+    loop.timerSet(Stopper, .timer, &stopper, due, Stopper.onFire);
+    loop.timerSet(Batched, .first, &batched, due, Batched.onFirst);
+    loop.timerSet(Batched, .second, &batched, due, Batched.onSecond);
+    loop.close(Batched, &batched, Batched.onDrained);
+    try loop.run();
+    try testing.expectEqual([2]u8{ 1, 0 }, batched.fired);
+    try testing.expectEqual(@as(u8, 1), batched.drains);
+    try testing.expectEqual(@as(u32, 0), Batched.stale_fires);
+}
+
+test "loop: a timer set again inside its expiry batch fires once, on a later tick" {
+    var loop: Io = undefined;
+    try loop.init(testing.allocator, options(5, Simulator.Faults.none));
+    defer loop.deinit(testing.allocator);
+    var batched: Batched = .{};
+    var stopper: Stopper = .{ .loop = &loop, .target = &batched, .rearm = true };
+    const due = loop.now() + 10;
+    loop.timerSet(Stopper, .timer, &stopper, due, Stopper.onFire);
+    loop.timerSet(Batched, .second, &batched, due, Batched.onSecond);
+    try loop.tick(.wait);
+    // Popped, then set again by the stopper's callback: not fired this tick.
+    try testing.expectEqual([2]u8{ 0, 0 }, batched.fired);
+    try testing.expect(batched.second.armed());
+    try loop.run();
+    try testing.expectEqual([2]u8{ 0, 1 }, batched.fired);
+    try testing.expectEqual(@as(u16, 0), batched.owner.inFlight());
+}
+
 const Acceptor = struct {
     owner: Io.Owner = .{},
     accept: Io.Op = .{},
