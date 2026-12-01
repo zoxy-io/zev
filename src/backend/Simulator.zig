@@ -351,6 +351,8 @@ hung_head: ?*OpState,
 /// The kinds `strandNext` waits for, and the kind it took once it has.
 strand_next: std.EnumSet(StrandKind),
 stranded_next: ?StrandKind,
+/// A test aimed the next reap at kernel pressure (`failNextReap`).
+reap_fault: bool,
 
 pub fn init(simulator: *Simulator, allocator: std.mem.Allocator, config: contract.Config(Options)) InitError!void {
     const options = config.backend;
@@ -401,6 +403,7 @@ pub fn init(simulator: *Simulator, allocator: std.mem.Allocator, config: contrac
         .hung_head = null,
         .strand_next = .empty,
         .stranded_next = null,
+        .reap_fault = false,
     };
     errdefer allocator.free(simulator.event_pool);
     simulator.event_slots = try allocator.alloc(*Event, entries);
@@ -670,6 +673,11 @@ pub fn cancel(simulator: *Simulator, target_user_data: u64, state: *OpState) voi
 pub fn reap(simulator: *Simulator, completions: []types.Completion, wait_ns: ?u64) contract.ReapError!u32 {
     assert(simulator.events.count <= simulator.events.capacity());
     assert(completions.len >= 1);
+    if (simulator.reap_fault) {
+        // Before anything moves: no time passes and nothing is collected.
+        simulator.reap_fault = false;
+        return error.SystemResources;
+    }
     if (simulator.options.faults.tick_ns_max != 0) {
         simulator.now_ns += simulator.prng.below(simulator.options.faults.tick_ns_max + 1);
     }
@@ -1894,6 +1902,15 @@ pub fn blackHole(simulator: *Simulator, address: *const types.Address) void {
     assert(!simulator.blackHoled(address));
     simulator.black_holes[simulator.black_holes_len] = .of(address);
     simulator.black_holes_len += 1;
+}
+
+/// The next reap fails with `SystemResources`, as io_uring's enter does
+/// under kernel pressure (EAGAIN, ENOMEM): nothing is submitted or
+/// collected, no time passes, and the reap after it goes on as before.
+pub fn failNextReap(simulator: *Simulator) void {
+    assert(!simulator.reap_fault);
+    assert(simulator.events.count <= simulator.events.capacity());
+    simulator.reap_fault = true;
 }
 
 /// The next socket-option call (`setNodelay`, `setLingerRst`) fails with

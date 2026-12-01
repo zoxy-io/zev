@@ -379,13 +379,18 @@ pub fn Loop(comptime Backend: type) type {
             assert(!loop.in_tick);
             loop.in_tick = true;
             defer loop.in_tick = false;
+            const queued = !loop.posts.empty() or !loop.drains.empty();
+            const wait_ns = loop.waitFor(mode, queued);
+            // A failed reap delivers nothing and leaves both queues where
+            // they are, for the next tick. The reap runs no callback, so
+            // the queues it leaves are the ones the wait was computed from;
+            // what this tick's callbacks queue waits for the next one.
+            const reaped = try loop.backend.reap(&loop.batch, wait_ns);
             var posts = loop.posts;
             loop.posts = .{};
             var drains = loop.drains;
             loop.drains = .{};
-
-            const wait_ns = loop.waitFor(mode, !posts.empty() or !drains.empty());
-            const reaped = try loop.backend.reap(&loop.batch, wait_ns);
+            assert(queued == (!posts.empty() or !drains.empty()));
             assert(reaped <= loop.batch.len);
             loop.counters.reaps += 1;
             loop.now_ns = loop.backend.nowNs();

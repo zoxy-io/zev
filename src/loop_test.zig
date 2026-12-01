@@ -203,6 +203,34 @@ test "loop: a stopped timer never fires and a post runs on the next tick, not in
     try testing.expect(clock.drained);
 }
 
+test "loop: a failed reap leaves queued posts and drains to the next tick, each run once" {
+    var loop: Io = undefined;
+    try loop.init(testing.allocator, options(3, Simulator.Faults.none));
+    defer loop.deinit(testing.allocator);
+    var posted: Clock = .{ .loop = &loop };
+    var closed: Clock = .{ .loop = &loop };
+    loop.post(Clock, .post_cell, &posted, Clock.onPost);
+    loop.close(Clock, &closed, Clock.onDrained);
+    try testing.expectEqual(Io.Owner.State.drain_queued, closed.owner.state);
+
+    loop.backend.failNextReap();
+    try testing.expectError(error.SystemResources, loop.tick(.wait));
+    // Nothing ran, and nothing was lost: both are still queued.
+    try testing.expectEqual(@as(u8, 0), posted.order_len);
+    try testing.expect(posted.post_cell.queued());
+    try testing.expectEqual(@as(u16, 1), posted.owner.inFlight());
+    try testing.expectEqual(Io.Owner.State.drain_queued, closed.owner.state);
+    try testing.expect(loop.hasWork());
+
+    try loop.tick(.wait);
+    try testing.expectEqualStrings("p", posted.order[0..posted.order_len]);
+    try testing.expectEqual(@as(u16, 0), posted.owner.inFlight());
+    try testing.expect(closed.drained);
+    try testing.expectEqual(@as(u64, 1), loop.counters.posts_run);
+    try testing.expectEqual(@as(u64, 1), loop.counters.drains_run);
+    try testing.expect(!loop.hasWork());
+}
+
 const Acceptor = struct {
     owner: Io.Owner = .{},
     accept: Io.Op = .{},

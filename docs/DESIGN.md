@@ -218,7 +218,10 @@ socket (its next receive or send, failed as soon as it is armed), and
 `failNextWrite` on a file (writing nothing). Each fails with the errno
 the test names, from the simulator's own `Errno`, so what is exercised is
 the caller's mapping of zev's error classes; none draws from the PRNG, so
-aiming one moves no other fate. `stallWrites` makes a file a slow disk:
+aiming one moves no other fate. `failNextReap` fails the loop's next reap
+with `SystemResources`, as io_uring's enter does under kernel pressure,
+before any time passes or anything is collected: what the loop had queued
+must still be there for the tick after. `stallWrites` makes a file a slow disk:
 each write's bytes land when it is performed and its completion comes a
 set time later, writes stalling side by side, a cancel too late to stop
 one finding nothing; `shortWrites` makes it a pipe, each write liable to
