@@ -16,6 +16,7 @@ const std = @import("std");
 const contract = @import("../contract.zig");
 const sockaddr = @import("sockaddr.zig");
 const types = @import("../types.zig");
+const waiters_module = @import("waiters.zig");
 
 const assert = std.debug.assert;
 const c = std.c;
@@ -60,6 +61,9 @@ pub const NotifierState = struct {
     read_fd: i32 = -1,
     write_fd: i32 = -1,
 };
+
+/// Chains of ops waiting on one descriptor and filter (src/backend/waiters.zig).
+const Waiters = waiters_module.Waiters(OpState);
 
 const events_max: u32 = 256;
 const wait_drain_reads_max: u32 = 64;
@@ -264,9 +268,7 @@ fn attemptQueued(backend: *Kqueue) void {
 /// registration for the rest of the chain.
 fn onEvent(backend: *Kqueue, event: *const c.Kevent) void {
     const index = backend.waiters.find(event.udata).?;
-    var node = backend.waiters.heads[index];
-    backend.waiters.remove(index);
-    assert(node != null);
+    var node: ?*OpState = backend.waiters.take(index);
     // Bounded by the ops armed at once: each waits in one chain.
     while (node) |state| { // lint:unbounded-ok — walks one chain of at most ops_max waiters.
         node = state.next_waiter;
@@ -318,9 +320,9 @@ const Attempt = union(enum) {
 };
 
 /// Wait for readiness. kqueue holds one registration per descriptor and
-/// filter, so an op joining a descriptor others already wait on joins
-/// their chain instead — many datagram receives on one socket, as io_uring
-/// allows (the API is io_uring's, DESIGN.md §2).
+/// filter, so an op joining a descriptor others already wait on joins the
+/// end of their chain instead, in O(1) — many datagram receives on one
+/// socket, as io_uring allows (the API is io_uring's, DESIGN.md §2).
 fn register(backend: *Kqueue, state: *OpState, fd: i32, filter: i16) void {
     assert(fd >= 0);
     assert(filter == c.EVFILT.READ or filter == c.EVFILT.WRITE);
@@ -329,13 +331,7 @@ fn register(backend: *Kqueue, state: *OpState, fd: i32, filter: i16) void {
     state.status = .registered;
     const key = waiterKey(fd, filter);
     if (backend.waiters.find(key)) |index| {
-        var tail = backend.waiters.heads[index].?;
-        var length: u32 = 0;
-        while (tail.next_waiter) |next| : (length += 1) {
-            assert(length < backend.ready.len);
-            tail = next;
-        }
-        tail.next_waiter = state;
+        backend.waiters.append(index, state);
         return;
     }
     backend.waiters.insert(key, state);
@@ -349,7 +345,8 @@ fn register(backend: *Kqueue, state: *OpState, fd: i32, filter: i16) void {
     };
     const rc = c.kevent(backend.kqueue_fd, (&change)[0..1], 1, &backend.events, 0, null);
     if (rc < 0) {
-        backend.waiters.remove(backend.waiters.find(key).?);
+        const taken = backend.waiters.take(backend.waiters.find(key).?);
+        assert(taken == state);
         backend.closeDial(state);
         state.status = .idle;
         backend.finish(state, -errnoValue(c.errno(rc)), 0);
@@ -367,14 +364,7 @@ fn deregister(backend: *Kqueue, state: *OpState) void {
     assert(state.status == .registered);
     const fd = registeredFd(state);
     const index = backend.waiters.find(waiterKey(fd, state.filter)).?;
-    const head = backend.waiters.heads[index].?;
-    if (head != state) {
-        unlinkWaiter(head, state);
-    } else if (state.next_waiter) |next| {
-        // The registration stays: its key names the chain, not the op.
-        backend.waiters.heads[index] = next;
-    } else {
-        backend.waiters.remove(index);
+    if (backend.waiters.unlink(index, state)) {
         const change: c.Kevent = .{
             .ident = @intCast(fd),
             .filter = state.filter,
@@ -390,96 +380,9 @@ fn deregister(backend: *Kqueue, state: *OpState) void {
         const rc = c.kevent(backend.kqueue_fd, (&change)[0..1], 1, &backend.events, 0, null);
         assert(rc == 0);
     }
-    state.next_waiter = null;
+    assert(state.next_waiter == null);
     backend.closeDial(state);
 }
-
-fn unlinkWaiter(head: *OpState, state: *OpState) void {
-    assert(head != state);
-    var previous = head;
-    var steps: u32 = 0;
-    while (previous.next_waiter != state) : (steps += 1) {
-        assert(steps < std.math.maxInt(u32));
-        previous = previous.next_waiter.?;
-    }
-    previous.next_waiter = state.next_waiter;
-}
-
-/// Chains of ops waiting on one descriptor and filter, keyed by both:
-/// open addressing over arrays sized at init to twice the completion
-/// budget, so it never fills and never allocates (DESIGN.md §7).
-const Waiters = struct {
-    keys: []u64,
-    heads: []?*OpState,
-    mask: u64,
-
-    const empty: u64 = std.math.maxInt(u64);
-
-    fn init(allocator: std.mem.Allocator, entries: u32) error{OutOfMemory}!Waiters {
-        assert(entries >= 1);
-        const capacity = std.math.ceilPowerOfTwoAssert(u64, @as(u64, entries) * 2);
-        const keys = try allocator.alloc(u64, capacity);
-        errdefer allocator.free(keys);
-        const heads = try allocator.alloc(?*OpState, capacity);
-        @memset(keys, empty);
-        @memset(heads, null);
-        return .{ .keys = keys, .heads = heads, .mask = capacity - 1 };
-    }
-
-    fn deinit(waiters: *Waiters, allocator: std.mem.Allocator) void {
-        allocator.free(waiters.heads);
-        allocator.free(waiters.keys);
-    }
-
-    fn slotOf(waiters: *const Waiters, key: u64) u64 {
-        assert(key != empty);
-        return ((key *% 0x9e3779b97f4a7c15) >> 32) & waiters.mask;
-    }
-
-    fn find(waiters: *const Waiters, key: u64) ?usize {
-        var slot = waiters.slotOf(key);
-        for (0..waiters.keys.len) |_| {
-            if (waiters.keys[slot] == empty) return null;
-            if (waiters.keys[slot] == key) return slot;
-            slot = (slot + 1) & waiters.mask;
-        }
-        return null;
-    }
-
-    fn insert(waiters: *Waiters, key: u64, head: *OpState) void {
-        assert(waiters.find(key) == null);
-        var slot = waiters.slotOf(key);
-        for (0..waiters.keys.len) |_| {
-            if (waiters.keys[slot] == empty) {
-                waiters.keys[slot] = key;
-                waiters.heads[slot] = head;
-                return;
-            }
-            slot = (slot + 1) & waiters.mask;
-        }
-        unreachable; // Twice the completion budget: never full.
-    }
-
-    /// Backward-shift deletion: no tombstones, so `find` stays exact.
-    fn remove(waiters: *Waiters, index: usize) void {
-        assert(waiters.keys[index] != empty);
-        var hole: u64 = index;
-        var probe = (hole + 1) & waiters.mask;
-        for (0..waiters.keys.len) |_| {
-            if (waiters.keys[probe] == empty) break;
-            const home = waiters.slotOf(waiters.keys[probe]);
-            // Move the entry back unless its home lies cyclically in (hole, probe].
-            if (((probe -% home) & waiters.mask) >= ((probe -% hole) & waiters.mask)) {
-                waiters.keys[hole] = waiters.keys[probe];
-                waiters.heads[hole] = waiters.heads[probe];
-                hole = probe;
-            }
-            probe = (probe + 1) & waiters.mask;
-        }
-        waiters.keys[hole] = empty;
-        waiters.heads[hole] = null;
-    }
-};
 
 fn registeredFd(state: *const OpState) i32 {
     assert(state.status == .registered);

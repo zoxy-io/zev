@@ -345,9 +345,13 @@ attempted when the backend next reaps; one that would block is registered
 one registration per descriptor and filter, so ops waiting on the same one
 — many datagram receives on one socket — form a chain behind a single
 registration, found through a fixed table sized at init to twice the
-completion budget; readiness retries the whole chain, a cancel unlinks one
-waiter, and the registration goes with the last. Results go to
-a FIFO sized to the completion budget, in io_uring's encoding. A
+completion budget (`src/backend/waiters.zig`, backend-neutral so its bounds
+are tested on every host); readiness retries the whole chain, and a
+waiter that still blocks joins the new chain's end through its tail, so
+one event that sends n receives back to wait costs O(n), not O(n²); a
+cancel unlinks one waiter, and the registration goes with the last.
+Results go to a FIFO sized to the completion budget, in io_uring's
+encoding. A
 provided-buffer receive takes its buffer at readiness and reports
 `NoBuffers` when the group is empty, as io_uring does. Cancel deletes the
 registration immediately. Notifiers are a pipe. File writes are blocking
