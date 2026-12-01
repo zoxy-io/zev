@@ -336,6 +336,30 @@ Measured and kept out, on the bench host (`--compare`, pinned):
   a 10.2% threshold; nothing else moved. With no measured benefit, the
   flag would add only a probe and a poll round trip on a socket that
   already holds data, which no scenario measures.
+- **Skipping the enter on a tick with no kernel work** (#22). A reap
+  with a zero wait that submits nothing, with no op or cancel outstanding,
+  can only learn that nothing is there; the experiment counted the SQEs
+  whose completions had not been copied back, and returned at once when
+  there were none. On 200,000 post-only ticks (Core Ultra 7 258V, Linux
+  7.2.15, one P-core, 5 runs a session), enters fell from 200,000 to none,
+  and each tick from 176 to 25 ns and from 132 to 18 ns in two sessions:
+  −86%, far beyond the post-only threshold of either. That is a
+  microbenchmark of a tick zoxy does not have. By its code (zoxy
+  `dbe4b26`, `Server.start` and `ZevIo.armSignalWait`) it arms its
+  listeners' accepts and a signal wait before `run`, and re-arms the wait
+  inside its own callback, so while `run` serves some kernel op is always
+  outstanding and the skip never fires. The count's own cost — an add per
+  submit and cancel and a subtraction per reap — was not resolved:
+  another workload loaded the host through both sessions, and the other
+  seven scenarios, inside the guard, had thresholds of 7–275%. With no
+  production tick to win, it stays out; the candidate and its scenario are
+  in #22. Only zoxy's teardown drain, after it cancels the signal wait,
+  ticks with nothing outstanding, and that is not a hot path: the skip is
+  worth revisiting only for a consumer with no standing kernel op.
+  Whatever is tried here, an enter
+  is never skipped while kernel work is outstanding: under
+  `DEFER_TASKRUN` only an enter that gets events runs its task work
+  (documented: io_uring_setup(2), `IORING_SETUP_DEFER_TASKRUN`).
 
 ## 9. The kqueue backend
 
