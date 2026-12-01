@@ -82,6 +82,7 @@ test {
     _ = @import("heap.zig");
     // The io_uring backend's own tests: the kernel answers only it can get.
     if (builtin.os.tag == .linux) _ = @import("backend/IoUring.zig");
+    _ = @import("backend/sockaddr.zig");
     _ = @import("loop_test.zig");
     _ = @import("conformance_test.zig");
     _ = @import("example_test.zig");
